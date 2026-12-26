@@ -160,6 +160,21 @@ export default function ProblemEditorForm({
         onUpdate={updateCase}
       />
 
+      <fieldset className="grid gap-3 rounded-xl border border-slate-200 p-4">
+        <legend className="px-2 font-semibold">Progressive hints</legend>
+        <p className="text-sm text-slate-600">
+          Students can reveal these in order. Leave a stage blank for automatic guidance.
+          Keep solutions and hidden tests out of hints.
+        </p>
+        {["Understand the task", "Choose an approach", "Check edge cases"].map((label, index) =>
+          <label className={labelClass} key={label}>
+            {index + 1}. {label}
+            <textarea className={fieldClass} rows={2} maxLength={1000} value={form.hints[index]}
+              onChange={event => updateForm("hints", form.hints.map((hint, i) =>
+                i === index ? event.target.value : hint))} />
+          </label>)}
+      </fieldset>
+
       <label className={labelClass}>
         Explanation
         <textarea

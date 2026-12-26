@@ -1,13 +1,16 @@
+import McqOptions from "./McqOptions";
+import { notifyProgress } from "../progressSync";
 /* eslint-disable react/prop-types */
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import quizCategories from "./QuizCategories";
 import UserMenu from "./UserMenu";
 import Footer from "./LandingPage/Footer";
 import { apiFetch } from "../api";
+import { attemptRequest, useLeaderboard } from "../learning";
 
 import logoImg from "./LandingPage/imaiges/logo.png";
-import heroImg from "./LandingPage/imaiges/landingImaige.png";
+import StudentDashboard, { ContestRow } from "./StudentDashboard";
 import "./home.css";
 import "./Questiondetail.css";
 
@@ -42,7 +45,6 @@ function Quiz({
   quizLanding = false,
   quizSettings = {},
   user,
-  users = [],
   theme,
   questions,
   routeCategory = "",
@@ -61,8 +63,13 @@ function Quiz({
   const [selectedAnswer, setSelectedAnswer] = useState("");
   const [isFinished, setIsFinished] = useState(false);
   const [localCategory, setLocalCategory] = useState("");
-  const [contestQuestions, setContestQuestions] = useState([]);
-  const [quizQuestions, setQuizQuestions] = useState([]);
+  const [attempt, setAttempt] = useState(null);
+  const [startError, setStartError] = useState("");
+  const [firstId, setFirstId] = useState("");
+  const [round, setRound] = useState(0);
+  const [correct, setCorrect] = useState(false);
+  const [checking, setChecking] = useState(false);
+  const starting = useRef(null);
   const [contestProblemsState, setContestProblemsState] = useState("loading");
   const [contestProblems, setContestProblems] = useState([]);
   const [contestProblemsError, setContestProblemsError] = useState("");
@@ -122,7 +129,7 @@ function Quiz({
   );
   const isContestOpen =
     !contestSettings?.isScheduled || (!isBeforeContest && !isAfterContest);
-  const isLeaderboardPublished = showLeaderboardToUsers && isAfterContest;
+  const isLeaderboardPublished = showLeaderboardToUsers && (!contestSettings?.isScheduled || isAfterContest);
   const timeToStartSeconds = scheduleStart
     ? Math.max(0, Math.floor((scheduleStart - nowTs) / 1000))
     : 0;
@@ -168,17 +175,7 @@ function Quiz({
     };
   }, [contestProblemsAttempt]);
 
-  const practiceQuestions = isContest
-    ? contestQuestions
-    : isConfiguredQuiz
-      ? quizQuestions
-      : selectedCategory
-        ? questions.filter(
-            (question) =>
-              question.category === selectedCategory &&
-              question.section !== "contest",
-          )
-        : [];
+  const practiceQuestions = attempt?.items || [];
   const currentQuestion = practiceQuestions[index];
   const currentHiddenTestCaseCount =
     typeof currentQuestion?.hiddenTestCaseCount === "number"
@@ -194,34 +191,7 @@ function Quiz({
     ? Math.max(0, Math.min(contestRemainingSeconds, timeToScheduleEndSeconds))
     : 0;
 
-  const leaderboard = useMemo(
-    () =>
-      users
-        .map((item) => {
-          const contest =
-            item.stats?.contestByName?.[contestName] ||
-            item.stats?.contest ||
-            {};
-          const totalQuestions = contest.totalQuestions || 0;
-          const avg = totalQuestions
-            ? (contest.totalTimeSeconds || 0) / totalQuestions
-            : Number.POSITIVE_INFINITY;
-          return {
-            name: item.name,
-            totalCorrect: contest.totalCorrect || 0,
-            avgTimePerQuestion: avg,
-            attempts: contest.attempts || 0,
-          };
-        })
-        .filter((item) => item.attempts > 0)
-        .sort(
-          (a, b) =>
-            b.totalCorrect - a.totalCorrect ||
-            a.avgTimePerQuestion - b.avgTimePerQuestion,
-        )
-        .slice(0, 5),
-    [contestName, users],
-  );
+  const leaderboard = useLeaderboard(isLeaderboardPublished && showContestLeaderboard, contestName);
 
   const getQuestionCount = (category) =>
     questions.filter(
@@ -278,206 +248,111 @@ function Quiz({
     setScore(0);
     setSelectedAnswer("");
     setIsFinished(false);
+    setChecking(false);
+    setStartError("");
+    setAttempt(null);
     setResultSubmission({ status: "idle", message: "" });
     setContestElapsedSeconds(0);
-    setContestRemainingSeconds(contestDurationSeconds);
-  }, [selectedCategory, contestDurationSeconds]);
-
-  const startPractice = (category) => {
-    onSelectCategory(category);
-  };
-
-  const startConfiguredQuiz = (requestedQuestionId = "") => {
-    const configuredQuestions = selectedQuizQuestions.slice(
-      0,
-      Math.min(
-        quizSettings?.quizQuestionCount || 10,
-        selectedQuizQuestions.length,
-      ),
-    );
-    const requestedQuestion = selectedQuizQuestions.find(
-      (question) => String(question.id) === String(requestedQuestionId),
-    );
-    const quizBank = requestedQuestion
-      ? [
-          requestedQuestion,
-          ...configuredQuestions.filter(
-            (question) => question.id !== requestedQuestion.id,
-          ),
-        ]
-      : configuredQuestions;
-    setQuizQuestions(quizBank);
-    setLocalCategory(QUIZ_CATEGORY);
-  };
-
-  const startContest = (requestedProblemId = "") => {
-    if (!isContestOpen) {
+    if (!selectedCategory) {
+      starting.current = null;
       return;
     }
+    let cancelled = false;
+    const key = JSON.stringify([selectedCategory, firstId, round, user.id]);
+    if (starting.current?.key !== key) {
+      starting.current = { key, promise: attemptRequest("", { category: selectedCategory, firstId }) };
+    }
+    starting.current.promise.then(result => {
+      if (cancelled) return;
+      if (selectedCategory === CONTEST_CATEGORY) {
+        const items = result.items.map(item => contestProblems.find(row => row.id === item.id));
+        if (items.some(item => !item)) throw new Error("Contest problems changed. Reopen the contest.");
+        setContestRemainingSeconds(result.remainingSeconds);
+        setAttempt({ ...result, items });
+      } else {
+        setAttempt(result);
+      }
+    }).catch(error => { if (!cancelled) setStartError(error.message); });
+    return () => { cancelled = true; };
+  }, [selectedCategory, firstId, round, user.id, isContest && contestProblems]);
 
-    const configuredContestBank = selectedContestProblems.slice(
-      0,
-      Math.min(contestQuestionCount, selectedContestProblems.length),
-    );
-    const requestedProblem = contestProblems.find(
-      (problem) => String(problem.id) === String(requestedProblemId),
-    );
-    const contestBank = requestedProblem
-      ? [
-          requestedProblem,
-          ...configuredContestBank.filter(
-            (problem) => problem.id !== requestedProblem.id,
-          ),
-        ].slice(0, contestQuestionCount)
-      : configuredContestBank;
-
-    setContestQuestions(contestBank);
-    setContestRemainingSeconds(contestDurationSeconds);
-    setContestElapsedSeconds(0);
+  const startPractice = (category) => onSelectCategory(category);
+  const startConfiguredQuiz = () => setLocalCategory(QUIZ_CATEGORY);
+  const startContest = (requestedId = "") => {
+    if (!isContestOpen) return;
+    setFirstId(requestedId);
     setLocalCategory(CONTEST_CATEGORY);
   };
-
   const openContest = () => onOpenContest?.();
 
-  const submitQuizResults = async (result) => {
-    if (resultSubmitInFlight.current) {
-      return;
-    }
-
+  const finishAttempt = async () => {
+    if (!attempt || resultSubmitInFlight.current) return;
     resultSubmitInFlight.current = true;
     setResultSubmission({ status: "loading", message: "" });
-
     try {
-      await onPracticeComplete(result);
+      const result = await attemptRequest("/" + attempt.id + "/finish");
+      notifyProgress();
+      onPracticeComplete(result.user);
+      setScore(result.score);
+      setContestElapsedSeconds(result.elapsedSeconds);
       setResultSubmission({ status: "success", message: "" });
       setIsFinished(true);
     } catch (error) {
-      setResultSubmission({
-        status: "error",
-        message:
-          error?.message || "Could not save quiz results. Please try again.",
-      });
+      setResultSubmission({ status: "error", message: error.message });
     } finally {
       resultSubmitInFlight.current = false;
     }
   };
 
   const handleContestSubmission = async () => {
-    if (resultSubmitInFlight.current) {
-      return;
-    }
-
-    const nextScore = score + 1;
-    const nextIndex = index + 1;
-
-    setScore(nextScore);
-    if (nextIndex < practiceQuestions.length) {
-      setIndex(nextIndex);
-      return;
-    }
-
-    await finishContestAttempt(nextScore, contestElapsedSeconds);
+    if (index + 1 < practiceQuestions.length) setIndex(index + 1);
+    else await finishAttempt();
   };
 
-  const finishContestAttempt = async (finalScore, elapsedSeconds) => {
-    await submitQuizResults({
-      category: "Contest",
-      totalQuestions: practiceQuestions.length,
-      score: finalScore,
-      totalTimeSeconds: elapsedSeconds,
-      contestName,
-    });
-  };
-
-  const checkAnswer = (option) => {
-    if (selectedAnswer) {
-      return;
-    }
-
-    const isCorrect = option === currentQuestion.answer;
-
-    setSelectedAnswer(option);
-    if (isCorrect) {
-      setScore((current) => current + 1);
+  const checkAnswer = async (option) => {
+    if (selectedAnswer || checking) return;
+    setChecking(true);
+    setResultSubmission({ status: "idle", message: "" });
+    try {
+      const result = await attemptRequest("/" + attempt.id + "/answer", {
+        itemId: currentQuestion.id, choice: option,
+      });
+      setCorrect(result.correct);
+      setSelectedAnswer(option);
+    } catch (error) {
+      setResultSubmission({ status: "error", message: error.message });
+    } finally {
+      setChecking(false);
     }
   };
 
   const goToNextQuestion = async () => {
-    if (!currentQuestion || !selectedAnswer) {
-      return;
-    }
-
-    if (resultSubmitInFlight.current) {
-      return;
-    }
-
-    const next = index + 1;
-
-    if (next < practiceQuestions.length) {
-      setIndex(next);
-      setSelectedAnswer("");
-    } else if (isContest) {
-      await finishContestAttempt(score, contestElapsedSeconds);
-    } else {
-      await submitQuizResults({
-        category: selectedCategory,
-        totalQuestions: practiceQuestions.length,
-        score,
-      });
-    }
-  };
-
-  const restartQuiz = () => {
-    setIndex(0);
-    setScore(0);
+    if (!currentQuestion || !selectedAnswer || resultSubmitInFlight.current) return;
+    if (index + 1 === practiceQuestions.length) return finishAttempt();
+    setIndex(index + 1);
     setSelectedAnswer("");
-    setIsFinished(false);
-    setResultSubmission({ status: "idle", message: "" });
-    setContestElapsedSeconds(0);
-    if (isContest) {
-      setContestRemainingSeconds(contestDurationSeconds);
-    }
   };
 
+  const restartQuiz = () => setRound(value => value + 1);
   const changePractice = () => {
     setLocalCategory("");
-    setContestQuestions([]);
+    setFirstId("");
     setShowContestLeaderboard(false);
-    setContestRemainingSeconds(contestDurationSeconds);
-    setContestElapsedSeconds(0);
-    setIndex(0);
-    setScore(0);
-    setSelectedAnswer("");
-    setIsFinished(false);
-    setResultSubmission({ status: "idle", message: "" });
     onChangePractice();
   };
 
   useEffect(() => {
-    if (!isContest || !started || isFinished || !currentQuestion) {
-      return;
-    }
-
+    if (!isContest || !attempt || isFinished || resultSubmission.status !== "idle") return;
     if (effectiveContestRemaining <= 0) {
-      finishContestAttempt(score, contestElapsedSeconds);
+      finishAttempt();
       return;
     }
-
-    const timerId = window.setTimeout(() => {
-      setContestRemainingSeconds((current) => Math.max(0, current - 1));
-      setContestElapsedSeconds((current) => current + 1);
+    const timer = window.setTimeout(() => {
+      setContestRemainingSeconds(value => Math.max(0, value - 1));
+      setContestElapsedSeconds(value => value + 1);
     }, 1000);
-
-    return () => window.clearTimeout(timerId);
-  }, [
-    contestElapsedSeconds,
-    currentQuestion,
-    effectiveContestRemaining,
-    isContest,
-    isFinished,
-    score,
-    started,
-  ]);
+    return () => window.clearTimeout(timer);
+  }, [attempt, effectiveContestRemaining, isContest, isFinished, resultSubmission.status]);
 
   if (quizLanding && !started) {
     return (
@@ -630,7 +505,7 @@ function Quiz({
                 contestProblemsState !== "ready" ||
                 !selectedContestProblems.length
               }
-              onClick={startContest}
+              onClick={() => startContest()}
               type="button"
             >
               {isBeforeContest ? "Contest Not Started" : "Start Contest"}
@@ -643,18 +518,17 @@ function Quiz({
 
   if (!started) {
     const contestCardSubtitle = isBeforeContest
-      ? `Starts in ${formatClock(timeToStartSeconds)}`
+      ? `Starts in ${formatLongCountdown(timeToStartSeconds)}`
       : isAfterContest
         ? "Contest has ended"
         : `Duration ${formatClock(contestDurationSeconds)} | ${contestQuestionCount} questions`;
 
     return (
       <main className={`quiz-shell home-page ${theme}-theme`}>
-        <nav className="home-navbar" aria-label="Main navigation">
+        <nav className="home-navbar student-navbar" aria-label="Main navigation">
           <div className="home-navbar-left">
             <img alt="Code Snipers logo" className="home-logo" src={logoImg} />
             <span className="home-brand">Code Snipers</span>
-            <span className="home-greeting">Hi, {user.name}</span>
           </div>
 
           <div className="home-nav-links">
@@ -691,212 +565,15 @@ function Quiz({
         </nav>
 
         <div className="home-container">
-          <section className="home-hero">
-            <div className="home-hero-content">
-              <span className="home-badge">Quick brain workout ⚡</span>
-              <h1 className="home-hero-title">
-                Code <span className="accent">Snipers</span>
-              </h1>
-              <p className="home-contest-name">{contestName}</p>
-              <p className="home-description">
-                Contest uses one full timer for the entire exam. You can see
-                remaining exam time live.
-              </p>
-              {isBeforeContest && (
-                <p className="home-description">
-                  Contest starts in{" "}
-                  <strong>{formatLongCountdown(timeToStartSeconds)}</strong>
-                </p>
-              )}
-            </div>
-
-            <div className="home-hero-visual">
-              <div
-                aria-hidden="true"
-                className="home-float-card home-float-code"
-              >
-                {"</>"}
-              </div>
-              <div
-                aria-hidden="true"
-                className="home-float-card home-float-rank"
-              >
-                <span>🏆 Rank</span>
-                <strong>#128</strong>
-              </div>
-              <img
-                alt="Developer coding on laptop"
-                className="home-hero-img"
-                src={heroImg}
-              />
-            </div>
-          </section>
-
-          <section className="home-start">
-            <h2 className="home-section-title">Start</h2>
-            <div className="home-start-cards">
-              <button className="home-action-card" type="button">
-                <a href="/quiz/start/">
-                  <span aria-hidden="true" className="home-action-icon purple">
-                    <svg fill="none" height="22" viewBox="0 0 24 24" width="22">
-                      <path
-                        d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8l-6-6z"
-                        stroke="currentColor"
-                        strokeLinejoin="round"
-                        strokeWidth="2"
-                      />
-                      <path
-                        d="M14 2v6h6M16 13H8M16 17H8M10 9H8"
-                        stroke="currentColor"
-                        strokeLinecap="round"
-                        strokeWidth="2"
-                      />
-                    </svg>
-                  </span>
-                  <span className="home-action-body">
-                    <strong>Quiz</strong>
-                    <small>Practice topic-wise questions.</small>
-                  </span>
-                  <span aria-hidden="true" className="home-action-arrow">
-                    →
-                  </span>
-                </a>
-              </button>
-
-              <button
-                className="home-action-card"
-                disabled={
-                  !isContestOpen ||
-                  contestProblemsState !== "ready" ||
-                  !contestProblems.length
-                }
-                onClick={openContest}
-                type="button"
-              >
-                <span aria-hidden="true" className="home-action-icon green">
-                  <svg fill="none" height="22" viewBox="0 0 24 24" width="22">
-                    <path
-                      d="M6 9H4.5a2.5 2.5 0 0 1 0-5H6M18 9h1.5a2.5 2.5 0 0 0 0-5H18M4 22h16M10 14.66V17c0 .55-.47.98-.97 1.21C7.85 18.75 7 20 7 22M14 14.66V17c0 .55.47.98.97 1.21C16.15 18.75 17 20 17 22M18 2H6v7a6 6 0 0 0 12 0V2z"
-                      stroke="currentColor"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      strokeWidth="2"
-                    />
-                  </svg>
-                </span>
-                <span className="home-action-body">
-                  <strong>Contest</strong>
-                  <small>{contestCardSubtitle}</small>
-                </span>
-                <span aria-hidden="true" className="home-action-arrow">
-                  →
-                </span>
-              </button>
-
-              {isLeaderboardPublished && (
-                <button
-                  className="home-action-card"
-                  onClick={() =>
-                    setShowContestLeaderboard((current) => !current)
-                  }
-                  type="button"
-                >
-                  <span aria-hidden="true" className="home-action-icon orange">
-                    <svg fill="none" height="22" viewBox="0 0 24 24" width="22">
-                      <path
-                        d="M18 20V10M12 20V4M6 20v-6"
-                        stroke="currentColor"
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                        strokeWidth="2"
-                      />
-                    </svg>
-                  </span>
-                  <span className="home-action-body">
-                    <strong>
-                      {showContestLeaderboard
-                        ? "Hide Contest Leaderboard"
-                        : "View Contest Leaderboard"}
-                    </strong>
-                    <small>See top performers in this contest.</small>
-                  </span>
-                  <span aria-hidden="true" className="home-action-arrow">
-                    →
-                  </span>
-                </button>
-              )}
-            </div>
-          </section>
-
-          <section aria-label="Platform statistics" className="home-stats">
-            <div className="home-stat-item">
-              <span aria-hidden="true" className="home-stat-icon blue">
-                <svg fill="none" height="20" viewBox="0 0 24 24" width="20">
-                  <path
-                    d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8l-6-6z"
-                    stroke="currentColor"
-                    strokeLinejoin="round"
-                    strokeWidth="2"
-                  />
-                </svg>
-              </span>
-              <div className="home-stat-text">
-                <strong>1500+ Problems</strong>
-                <span>Solve real coding problems</span>
-              </div>
-            </div>
-            <div className="home-stat-item">
-              <span aria-hidden="true" className="home-stat-icon green">
-                <svg fill="none" height="20" viewBox="0 0 24 24" width="20">
-                  <path
-                    d="M22 10v6M2 10l10-5 10 5-10 5zM6 12v5c0 1.1 2.7 2 6 2s6-.9 6-2v-5"
-                    stroke="currentColor"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    strokeWidth="2"
-                  />
-                </svg>
-              </span>
-              <div className="home-stat-text">
-                <strong>50+ Courses</strong>
-                <span>Structured learning paths</span>
-              </div>
-            </div>
-            <div className="home-stat-item">
-              <span aria-hidden="true" className="home-stat-icon purple">
-                <svg fill="none" height="20" viewBox="0 0 24 24" width="20">
-                  <path
-                    d="M6 9H4.5a2.5 2.5 0 0 1 0-5H6M18 9h1.5a2.5 2.5 0 0 0 0-5H18M4 22h16M10 14.66V17c0 .55-.47.98-.97 1.21C7.85 18.75 7 20 7 22M14 14.66V17c0 .55.47.98.97 1.21C16.15 18.75 17 20 17 22M18 2H6v7a6 6 0 0 0 12 0V2z"
-                    stroke="currentColor"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    strokeWidth="2"
-                  />
-                </svg>
-              </span>
-              <div className="home-stat-text">
-                <strong>50+ Contests</strong>
-                <span>Compete and win rewards</span>
-              </div>
-            </div>
-            <div className="home-stat-item">
-              <span aria-hidden="true" className="home-stat-icon orange">
-                <svg fill="none" height="20" viewBox="0 0 24 24" width="20">
-                  <path
-                    d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM23 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"
-                    stroke="currentColor"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    strokeWidth="2"
-                  />
-                </svg>
-              </span>
-              <div className="home-stat-text">
-                <strong>1K+ Users</strong>
-                <span>Growing developer community</span>
-              </div>
-            </div>
-          </section>
+          {!userBlocked && <StudentDashboard key={user.id} user={user}
+            published={isLeaderboardPublished} contestKey={contestName} />}
+          <ContestRow name={contestName}
+            subtitle={isBeforeContest
+              ? new Date(scheduleStart).toLocaleString("en-GB", { dateStyle: "medium", timeStyle: "short" }) + " ? " + contestCardSubtitle
+              : contestCardSubtitle}
+            disabled={!isContestOpen || contestProblemsState !== "ready" || !selectedContestProblems.length}
+            open={openContest} published={isLeaderboardPublished} expanded={showContestLeaderboard}
+            toggle={() => setShowContestLeaderboard(value => !value)} leaderboard={leaderboard} />
 
           <section className="home-practice-section">
             <h2 className="home-section-title">Quiz Categories</h2>
@@ -944,9 +621,10 @@ function Quiz({
                     )}
                     <h2>{language.name}</h2>
                     <p>
-                      {count
-                        ? `${count} question${count === 1 ? "" : "s"}`
-                        : "No questions yet"}
+                      {count ? count + (count === 1 ? " question" : " questions") :
+                        language.assessmentCount ? "" : "No questions yet"}
+                      {!!language.assessmentCount && (count ? " + " : "") + language.assessmentCount +
+                        (language.assessmentCount === 1 ? " assessment" : " assessments")}
                     </p>
                     <span className="button">Open</span>
                   </Link>
@@ -979,35 +657,22 @@ function Quiz({
             )}
           </section>
 
-          {showContestLeaderboard &&
-            isLeaderboardPublished &&
-            leaderboard.length > 0 && (
-              <section
-                aria-label="Contest leaderboard"
-                className="home-leaderboard"
-              >
-                <h2 className="home-section-title">{contestName}</h2>
-                {leaderboard.map((row, idx) => (
-                  <div
-                    className="home-leaderboard-row"
-                    key={`${row.name}-${idx}`}
-                  >
-                    <strong>
-                      #{idx + 1} {row.name}
-                    </strong>
-                    <span>
-                      {row.totalCorrect} correct |{" "}
-                      {row.avgTimePerQuestion.toFixed(2)}s avg
-                    </span>
-                  </div>
-                ))}
-              </section>
-            )}
-
           <div className="home-footer-wrap">
             <Footer />
           </div>
         </div>
+      </main>
+    );
+  }
+
+  if (!attempt) {
+    return (
+      <main className={`quiz-shell ${theme}-theme`}>
+        <section className="question-panel">
+          <p role="status">{startError || "Preparing your questions?"}</p>
+          {startError && <button className="primary-action" onClick={restartQuiz}>Retry</button>}
+          <button className="secondary-action" onClick={changePractice}>Back to practice</button>
+        </section>
       </main>
     );
   }
@@ -1109,20 +774,8 @@ function Quiz({
           <div className="progress-track">
             <span style={{ width: `${progress}%` }} />
           </div>
-          <h2>{currentQuestion.question}</h2>
-          <div className="answer-grid">
-            {currentQuestion.options.map((option) => (
-              <button
-                className={`answer-option ${selectedAnswer === option ? (option === currentQuestion.answer ? "correct" : "wrong") : ""}`}
-                disabled={Boolean(selectedAnswer)}
-                key={option}
-                onClick={() => checkAnswer(option)}
-                type="button"
-              >
-                {option}
-              </button>
-            ))}
-          </div>
+          <McqOptions item={currentQuestion} selected={selectedAnswer} disabled={checking || Boolean(selectedAnswer)}
+            verdict={correct ? "correct" : "wrong"} onSelect={option => checkAnswer(option)} />
           <div className="result-actions">
             <button
               className="primary-action"
@@ -1188,7 +841,7 @@ function Quiz({
               <button
                 className="secondary-action"
                 onClick={() =>
-                  finishContestAttempt(score, contestElapsedSeconds)
+                  finishAttempt()
                 }
                 type="button"
               >
@@ -1327,6 +980,7 @@ function Quiz({
               <CodeCompiler
                 hiddenTestCaseCount={currentHiddenTestCaseCount}
                 onLogout={onLogout}
+                contestAttemptId={attempt.id}
                 onSolutionSubmitted={handleContestSubmission}
                 onToggleTheme={onToggleTheme}
                 preferredLanguage={currentQuestion.programmingLanguage}
@@ -1393,17 +1047,11 @@ function Quiz({
         <div className="answer-grid">
           {currentQuestion.options.map((option) => {
             const isSelected = selectedAnswer === option;
-            const isAnswer = option === currentQuestion.answer;
-            const stateClass =
-              selectedAnswer && isAnswer
-                ? "correct"
-                : isSelected
-                  ? "wrong"
-                  : "";
+            const stateClass = isSelected ? (correct ? "correct" : "wrong") : "";
             return (
               <button
                 className={`answer-option ${stateClass}`}
-                disabled={Boolean(selectedAnswer)}
+                disabled={checking || Boolean(selectedAnswer)}
                 key={option}
                 onClick={() => checkAnswer(option)}
               >

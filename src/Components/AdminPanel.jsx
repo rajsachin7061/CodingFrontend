@@ -1,5 +1,6 @@
 /* eslint-disable react/prop-types */
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { useLeaderboard } from "../learning";
 import ProblemManagement from "./ProblemManagement";
 import quizCategories, { defaultQuizCategory } from "./QuizCategories";
 import { problemsApi } from "../features/admin/api/adminApi";
@@ -135,41 +136,7 @@ function AdminPanel({
     };
   }, [activeView]);
 
-  const leaderboard = useMemo(
-    () =>
-      users
-        .map((user) => {
-          const contestStats =
-            user.stats?.contestByName?.[
-              (settingsDraft.contestName || "Weekly Contest").trim()
-            ] ||
-            user.stats?.contest ||
-            {};
-          const totalQuestions = contestStats.totalQuestions || 0;
-          const totalCorrect = contestStats.totalCorrect || 0;
-          const totalTimeSeconds = contestStats.totalTimeSeconds || 0;
-          const avgTimePerQuestion = totalQuestions
-            ? totalTimeSeconds / totalQuestions
-            : Number.POSITIVE_INFINITY;
-
-          return {
-            email: user.email,
-            name: user.name,
-            totalCorrect,
-            attempts: contestStats.attempts || 0,
-            avgTimePerQuestion,
-          };
-        })
-        .filter((item) => item.attempts > 0)
-        .sort((a, b) => {
-          if (b.totalCorrect !== a.totalCorrect) {
-            return b.totalCorrect - a.totalCorrect;
-          }
-
-          return a.avgTimePerQuestion - b.avgTimePerQuestion;
-        }),
-    [settingsDraft.contestName, users],
-  );
+  const leaderboard = useLeaderboard(activeView === "leaderboard", contestSettings?.contestName, true);
 
   const clearMessage = () => {
     setMessage({ text: "", type: "error" });
@@ -226,7 +193,7 @@ function AdminPanel({
 
   const getUserDraft = (user) => ({
     name: userDrafts[user.email]?.name ?? user.name,
-    password: userDrafts[user.email]?.password ?? user.password,
+    password: userDrafts[user.email]?.password ?? "",
   });
 
   const getQuestionDraft = (question) => {
@@ -244,7 +211,7 @@ function AdminPanel({
     setEditingUser(user.email);
     setUserDrafts((current) => ({
       ...current,
-      [user.email]: { name: user.name, password: user.password },
+      [user.email]: { name: user.name, password: "" },
     }));
     clearMessage();
   };
@@ -315,11 +282,17 @@ function AdminPanel({
     }
 
     const saved = await runMutation(
-      () => onUpdateUser(user.email, { name, password: userDraft.password }),
+      () => onUpdateUser(user.email, {
+        name,
+        ...(userDraft.password ? { password: userDraft.password } : {}),
+      }),
       "User details updated successfully.",
       "Could not update user details.",
     );
-    if (saved) setEditingUser("");
+    if (saved) {
+      setEditingUser("");
+      setUserDrafts({});
+    }
   };
 
   const saveQuestion = async (event, question) => {
@@ -568,7 +541,6 @@ function AdminPanel({
                       <div>
                         <strong>{user.name}</strong>
                         <span>{user.email}</span>
-                        {!isEditing && <span>Password: {user.password}</span>}
                       </div>
                       <span
                         className={
@@ -595,8 +567,11 @@ function AdminPanel({
                             />
                           </label>
                           <label>
-                            Password
+                            New password (optional)
                             <input
+                              type="password"
+                              autoComplete="new-password"
+                              placeholder="Leave blank to keep current password"
                               value={userDraft.password}
                               onChange={(event) =>
                                 updateUserDraft(

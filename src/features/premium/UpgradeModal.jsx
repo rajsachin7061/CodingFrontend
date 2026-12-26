@@ -1,8 +1,10 @@
 /* eslint-disable react/prop-types */
-import { Link } from "react-router-dom";
+import { Link, useLocation } from "react-router-dom";
 import { pageRoutes } from "../../pageRoutes";
+import PremiumPreview from "./PremiumPreview";
 
 export default function UpgradeModal({ module = "Premium", onClose }) {
+  const { pathname } = useLocation();
   return (
     <div
       className="premium-modal-backdrop"
@@ -30,7 +32,9 @@ export default function UpgradeModal({ module = "Premium", onClose }) {
           Get advanced questions, detailed explanations, and premium learning
           resources with module-based access.
         </p>
-        <Link className="premium-checkout" onClick={onClose} to={pageRoutes.premium}>
+        <PremiumPreview modules={["DSA", "PRACTICE"].includes(module) ? [module] : ["DSA", "PRACTICE"]} />
+        <Link className="premium-checkout" onClick={onClose} to={pageRoutes.premium}
+          state={{ focusModule: module, origin: { module, path: pathname } }}>
           See premium plans
         </Link>
       </section>

@@ -1,6 +1,9 @@
 /* eslint-disable react/prop-types */
+import { purchaseName } from "../features/premium/planOffers";
+
 function AuthPage({
   form,
+  premiumReturn,
   isRegister,
   isLoading,
   message,
@@ -9,14 +12,18 @@ function AuthPage({
   onSubmit,
   onSwitchMode,
 }) {
+  const plan = premiumReturn?.plan || premiumReturn?.focusModule;
+  const heading = plan ? purchaseName(plan) : "Premium plans";
   return (
     <main className="quiz-shell auth-shell">
       <section className="auth-panel">
         <div className="auth-copy">
-          <p className="eyebrow">Online Quiz</p>
+          <p className="eyebrow">{premiumReturn ? heading : "Online Quiz"}</p>
           <h1>{isRegister ? "Create Account" : "Welcome Back"}</h1>
           <p className="hero-text">
-            {isRegister
+            {premiumReturn
+              ? "You’ll return to Premium to review your access and current pricing before checkout."
+              : isRegister
               ? "Register once, then start your quiz with your name saved for the next visit."
               : "Log in to confirm who is playing and unlock the quiz round."}
           </p>

@@ -10,12 +10,17 @@ export const pageRoutes = {
   contest: "/contest",
   compiler: "/compiler",
   profile: "/profile",
+  publicSettings: "/profile/public",
   editProfile: "/profile/edit",
   certificate: "/profile/certificate",
   resume: "/profile/resume",
   logout: "/logout",
   admin: "/admin",
   premium: "/premium",
+  premiumDashboard: "/premium/dashboard",
+  premiumLibrary: "/premium/library",
+  premiumInterview: "/premium/interview",
+  premiumRoadmaps: "/premium/roadmaps",
   problems: "/javaproblems",
   Allproblem: "/all-problem",
   StartQuiz: "/quiz/start/",
@@ -61,12 +66,18 @@ const pathToPage = {
   [pageRoutes.contest]: "contest",
   [pageRoutes.compiler]: "compiler",
   [pageRoutes.profile]: "profile",
+  [pageRoutes.publicSettings]: "publicSettings",
   [pageRoutes.editProfile]: "editProfile",
   [pageRoutes.certificate]: "certificate",
   [pageRoutes.resume]: "resume",
   [pageRoutes.logout]: "logout",
   [pageRoutes.admin]: "admin",
   [pageRoutes.premium]: "premium",
+  [pageRoutes.premiumDashboard]: "premiumDashboard",
+  [pageRoutes.premiumLibrary]: "premiumLibrary",
+  [pageRoutes.premiumInterview]: "premiumInterview",
+  [pageRoutes.premiumRoadmaps]: "premiumRoadmaps",
+  [pageRoutes.Practice]: "Practice",
   [pageRoutes.StartQuiz]: "StartQuiz",
   [pageRoutes.QuizStart]: "QuizStart",
   [pageRoutes.Aboutus]: "Aboutus",
@@ -110,6 +121,8 @@ export const getQuizCategoryFromPath = (pathname) => {
 };
 
 export const getRequestedPageFromPath = (pathname) => {
+  if (/^\/assessment\/[a-f0-9]{24}$/.test(pathname)) return "assessment";
+  if (/^\/certificate\/[a-f0-9-]{36}$/.test(pathname)) return "verifyCertificate";
   if (getQuizCategoryFromPath(pathname)) {
     return "quiz";
   }
@@ -140,10 +153,16 @@ export const getRequestedPageFromPath = (pathname) => {
 export const getAllowedPage = (pathname, currentUser) => {
   const page = getRequestedPageFromPath(pathname);
   const protectedPages = [
+    "premiumDashboard",
+    "premiumLibrary",
+    "premiumInterview",
+    "premiumRoadmaps",
+    "assessment",
     "quiz",
     "quizStart",
     "contest",
     "profile",
+    "publicSettings",
     "editProfile",
     "certificate",
     "resume",

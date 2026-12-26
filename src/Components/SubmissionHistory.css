@@ -1,0 +1,20 @@
+.sh-history { font-size: .9rem; text-align: left; min-width: 0; overflow-wrap: anywhere; }
+.sh-history h2 { margin: 0; font-size: 1.14rem; }
+.sh-history p, .sh-entry small { color: var(--muted, #52617a); margin: 6px 0; font-size: .82rem; }
+.sh-actions, .sh-row { display: flex; gap: 8px 12px; flex-wrap: wrap; align-items: center; }
+.sh-actions { margin: 14px 0; }
+.sh-history button, .sh-history select, .sd-history-toggle {
+  padding: 7px 10px; font-size: .84rem; font-weight: 600;
+  border: 1px solid var(--border, #ccd6e8); border-radius: 8px;
+  background: var(--paper, white); color: var(--brand, #2544a8); cursor: pointer;
+}
+.sh-history button:disabled { opacity: .45; cursor: default; }
+.sh-entry { border-top: 1px solid var(--border, #dbe2ef); padding: 13px 0; }
+.sh-row { margin: 5px 0; }
+.sh-row button { margin-left: auto; }
+.sh-row strong { color: #a02734; background: #ffeced; padding: 4px 8px; border-radius: 6px; }
+.sh-row strong[data-accepted="true"] { color: #08634a; background: #def8ee; }
+.sh-code pre { max-height: 380px; overflow: auto; white-space: pre; background: #111b30; color: #e0eaff;
+  padding: 14px; border-radius: 10px; font-size: .87rem; line-height: 1.6; }
+.sd-history-toggle { margin-top: 12px; }
+.sd-card.sd-history-all { margin-top: 16px; }

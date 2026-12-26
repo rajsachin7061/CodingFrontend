@@ -1,25 +1,16 @@
-import { useEffect, useMemo, useState } from "react";
+import { AssessmentCard, StartAssessment } from "./AssessmentCard";
+import { buildRoadmap, exercisePath, nextExercise } from "../roadmap";
+import { useEffect, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
-import { apiFetch } from "../api";
+import { openWorkspace } from "../workspace";
+import { readProgress, SessionChanged, watchProgress } from "../progressSync";
 import PremiumLock from "../features/premium/PremiumLock";
 import UpgradeModal from "../features/premium/UpgradeModal";
 import "../features/premium/premium.css";
 import "./PracticeLearningPath.css";
 import Footer from "./LandingPage/Footer.jsx";
 
-const STORAGE_KEY = "leaderS-practice-progress";
-
-const requestJson = async (path) => {
-  const response = await apiFetch(path);
-  const payload = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(payload.message || "Request failed.");
-  return payload;
-};
-
 const isImageUrl = (value = "") => /^(https?:\/\/|\/|data:image\/)/i.test(value);
-
-const clamp = (value, min = 0, max = 100) =>
-  Math.min(Math.max(value, min), max);
 
 const getFallbackIcon = (languageName = "", slug = "") => {
   const key = (languageName || slug || "L").toLowerCase();
@@ -134,22 +125,6 @@ const getThemeForPath = (language = {}) => {
   return PATH_THEMES.default;
 };
 
-const readProgressState = () => {
-  if (typeof window === "undefined") return {};
-
-  try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
-    return raw ? JSON.parse(raw) : {};
-  } catch {
-    return {};
-  }
-};
-
-const writeProgressState = (nextState) => {
-  if (typeof window === "undefined") return;
-  window.localStorage.setItem(STORAGE_KEY, JSON.stringify(nextState));
-};
-
 const getModuleAccent = (index) => {
   const palette = [
     { soft: "#eef2ff", strong: "#6366f1" },
@@ -163,12 +138,20 @@ const getModuleAccent = (index) => {
   return palette[index % palette.length];
 };
 
-const buildModuleDescription = (module = {}, fallbackLabel = "Module") => {
-  if (module.description) return module.description;
-  return `Practice ${fallbackLabel.toLowerCase()} concepts with focused questions and guided progress.`;
-};
+const labels = { completed: "Completed", "in-progress": "In progress", available: "Available",
+  locked: "Locked", empty: "Coming soon" };
 
-export default function PracticeLearningPath() {
+function TopicGoal({ unit }) {
+  if (!unit.questionCount) return <p>Exercises will appear here when published.</p>;
+  return <>
+    <p><strong>Goal</strong> {unit.objective || unit.description ||
+      "Solve all " + unit.questionCount + (unit.questionCount === 1 ? " exercise" : " exercises") + " in " + unit.title + "."}</p>
+    {unit.prerequisite ? <p className="topic-before">Open {unit.prerequisite} first.</p> :
+      unit.previous && <p className="topic-before">Suggested preparation &middot; {unit.previous}</p>}
+  </>;
+}
+
+export default function PracticeLearningPath({ account }) {
   const { languageSlug, moduleId } = useParams();
   const navigate = useNavigate();
   const [language, setLanguage] = useState(null);
@@ -176,31 +159,22 @@ export default function PracticeLearningPath() {
   const [questions, setQuestions] = useState([]);
   const [status, setStatus] = useState("loading");
   const [message, setMessage] = useState("");
-  const [progressState, setProgressState] = useState({});
+  const [summary, setSummary] = useState({});
   const [reloadAttempt, setReloadAttempt] = useState(0);
+  const [resumeError, setResumeError] = useState(false);
   const [upgradeModule, setUpgradeModule] = useState("");
 
   useEffect(() => {
-    let cancelled = false;
+    let loaded = false;
+    setStatus("loading");
+    setMessage("");
+    setResumeError(false);
+    const path = "/api/practice/languages/" + encodeURIComponent(languageSlug) + "/modules";
 
-    const load = async () => {
-      setStatus("loading");
-      setMessage("");
-      setProgressState(readProgressState());
-
+    return watchProgress(async signal => {
       try {
-        const languages = await requestJson("/api/practice/languages");
-        if (!Array.isArray(languages.items)) {
-          throw new Error("The server returned an unexpected learning paths response.");
-        }
-        const selectedLanguage = (languages.items || []).find((item) => item.slug === languageSlug);
-
-        if (!selectedLanguage) {
-          throw new Error("Learning path not found.");
-        }
-
-        const modulePayload = await requestJson(`/api/practice/languages/${encodeURIComponent(languageSlug)}/modules`);
-        if (!Array.isArray(modulePayload.items)) {
+        const modulePayload = await readProgress(path, account, signal);
+        if (!Array.isArray(modulePayload.items) || !modulePayload.language || !modulePayload.progress) {
           throw new Error("The server returned an unexpected modules response.");
         }
         const nextModules = (modulePayload.items || []).map((module, index) => ({
@@ -214,8 +188,8 @@ export default function PracticeLearningPath() {
             throw new Error("Module not found in this learning path.");
           }
 
-          const questionPayload = await requestJson(
-            `/api/practice/languages/${encodeURIComponent(languageSlug)}/modules/${encodeURIComponent(moduleId)}/questions`,
+          const questionPayload = await readProgress(
+            path + "/" + encodeURIComponent(moduleId) + "/questions", account, signal,
           );
           if (!Array.isArray(questionPayload.items)) {
             throw new Error("The server returned an unexpected questions response.");
@@ -223,116 +197,43 @@ export default function PracticeLearningPath() {
           nextQuestions = questionPayload.items || [];
         }
 
-        if (!cancelled) {
-          setLanguage(selectedLanguage);
+        if (!signal.aborted) {
+          if (!loaded && moduleId && account) {
+            openWorkspace("/api/learning/workspace/module/" + moduleId, account)
+              .catch(() => { if (!signal.aborted) setResumeError(true); });
+          }
+          loaded = true;
+          setMessage("");
+          setLanguage(modulePayload.language);
+          setSummary(modulePayload.progress);
           setModules(nextModules);
           setQuestions(nextQuestions);
           setStatus("ready");
         }
       } catch (error) {
-        if (!cancelled) {
+        if (signal.aborted) return;
+        if (!loaded || error instanceof SessionChanged) {
           setStatus("error");
           setMessage(error?.message || "Could not load this learning path.");
+        } else {
+          setMessage("Updates are delayed. Showing the last saved progress.");
         }
       }
-    };
+    }, Boolean(account));
+  }, [languageSlug, moduleId, reloadAttempt, account]);
 
-    load();
-    return () => {
-      cancelled = true;
-    };
-  }, [languageSlug, moduleId, reloadAttempt]);
-
-  const pathProgress = useMemo(() => {
-    const saved = progressState[languageSlug] || {};
-    const total = modules.length || 1;
-    const completed = modules.filter((module) => saved[module.id]?.status === "completed").length;
-    const inProgress = modules.filter((module) => saved[module.id]?.status === "in-progress").length;
-    const progress = ((completed + inProgress * 0.5) / total) * 100;
-    return clamp(Math.round(progress), 0, 100);
-  }, [languageSlug, modules, progressState]);
-
-  const totalQuestions = modules.reduce((sum, module) => sum + Number(module.questionCount || 0), 0);
-  const activeModule = modules.find((item) => item.id === moduleId);
+  const { progress: pathProgress, questionCount: totalQuestions } = summary;
+  const { steps, next, completed, total } = buildRoadmap(modules, Boolean(account));
+  const activeModule = steps.find(item => item.id === moduleId);
   const theme = getThemeForPath(language);
+  const exercise = nextExercise(questions);
+  const hasFinal = steps.some(unit => unit.assessment);
+  const pathDone = total > 0 && total === completed;
+  const modulePath = unit => "/practice/" + encodeURIComponent(languageSlug) + "/modules/" + encodeURIComponent(unit.id);
 
-  const getModuleState = (module, index) => {
-    const saved = progressState[languageSlug]?.[module.id];
-    const previousModules = modules.slice(0, index);
-    const previousUnlocked = previousModules.every((item) => {
-      const entry = progressState[languageSlug]?.[item.id];
-      return entry?.status === "completed" || entry?.status === "in-progress";
-    });
+  const handleStartModule = unit => navigate(modulePath(unit));
 
-    const baseProgress = saved?.progress ?? (() => {
-      if (saved?.status === "completed") return 100;
-      if (saved?.status === "in-progress") return 52;
-      if (index === 0) return 18;
-      if (previousUnlocked) return 8;
-      return 0;
-    })();
-
-    if (saved?.status === "completed") {
-      return {
-        status: "completed",
-        label: "Completed",
-        progress: clamp(Number(saved.progress) || 100),
-      };
-    }
-
-    if (saved?.status === "in-progress") {
-      return {
-        status: "in-progress",
-        label: "In progress",
-        progress: clamp(Number(saved.progress) || baseProgress),
-      };
-    }
-
-    if (index === 0 || previousUnlocked) {
-      return {
-        status: "available",
-        label: "Ready to start",
-        progress: clamp(Number(baseProgress) || 0),
-      };
-    }
-
-    return {
-      status: "locked",
-      label: "Locked",
-      progress: 0,
-    };
-  };
-
-  const handleStartModule = (module, index) => {
-    const nextState = readProgressState();
-    const currentPath = nextState[languageSlug] || {};
-    const moduleState = getModuleState(module, index);
-
-    const derivedProgress = clamp(
-      moduleState.progress ||
-        Math.min(88, 24 + (index + 1) * 18 + Number(module.questionCount || 0) * 2),
-      0,
-      100,
-    );
-
-    const saved = {
-      ...currentPath,
-      [module.id]: {
-        status: moduleState.status === "completed" ? "completed" : "in-progress",
-        progress: derivedProgress,
-      },
-    };
-
-    const nextProgressState = { ...nextState, [languageSlug]: saved };
-    setProgressState(nextProgressState);
-    writeProgressState(nextProgressState);
-
-    if (language?.slug) {
-      navigate(`/practice/${encodeURIComponent(language.slug)}/modules/${encodeURIComponent(module.id)}`);
-    }
-  };
-
-  if (status === "loading") {
+  if (status === "loading" || (status === "ready" && moduleId && !activeModule)) {
     return (
       <main className="learning-path-shell">
         <div className="learning-dashboard-shell">
@@ -378,6 +279,7 @@ export default function PracticeLearningPath() {
   return (
     <main className="learning-path-shell">
       <div className="learning-dashboard-shell">
+        {message && <p role="status">{message}</p>}
         <Link className="learning-back" to="/quiz">
           ← All learning paths
         </Link>
@@ -395,14 +297,15 @@ export default function PracticeLearningPath() {
                 </div>
                 <p className="learning-hero__description">{getLanguageDescription(language)}</p>
 
+                {!account && <p>Sign in to track your progress.</p>}
                 <div className="learning-stat-grid">
                   <div className="learning-stat-card" style={{ background: "rgba(255,255,255,0.35)" }}>
                     <span>Modules</span>
                     <strong>{modules.length}</strong>
                   </div>
                   <div className="learning-stat-card" style={{ background: "rgba(255,255,255,0.35)" }}>
-                    <span>Questions</span>
-                    <strong>{totalQuestions}</strong>
+                    <span>{hasFinal ? "Exercises and finals completed" : "Solved"}</span>
+                    <strong>{summary.solvedCount} / {totalQuestions}</strong>
                   </div>
                   <div className="learning-stat-card" style={{ background: "rgba(255,255,255,0.35)" }}>
                     <span>Progress</span>
@@ -427,7 +330,7 @@ export default function PracticeLearningPath() {
 
                     <div className="learning-path-visual__screen-body">
                       <div className="learning-path-visual__ring-wrap">
-                        <div className="learning-path-visual__ring">
+                        <div className="learning-path-visual__ring" style={{ "--progress": pathProgress + "%" }}>
                           <span>{pathProgress}%</span>
                         </div>
                       </div>
@@ -435,7 +338,7 @@ export default function PracticeLearningPath() {
                       <div className="learning-path-visual__summary">
                         <strong>{language?.name || "Learning path"}</strong>
                         <small>
-                          {modules.length} modules • {totalQuestions} questions
+                          {modules.length} modules • {totalQuestions} {hasFinal ? "tasks" : "questions"}
                         </small>
                       </div>
                     </div>
@@ -462,63 +365,79 @@ export default function PracticeLearningPath() {
               <div className="learning-section-heading">
                 <div>
                   <p className="learning-section-heading__eyebrow">Modules</p>
-                  <h2>Progress roadmap</h2>
+                  <h2>Learning roadmap</h2>
                 </div>
                 <span className="learning-section-badge">
-                  {modules.length} {modules.length === 1 ? "module" : "modules"}
+                  {completed} / {total} milestones earned
                 </span>
               </div>
 
+              {total > 0 && (
+                <div className="roadmap-guide">
+                  <div>
+                    <span>{pathDone ? "Path complete" : next ? "Recommended next" : "Remaining exercises"}</span>
+                    <h3>{pathDone ? "All milestones earned" : next?.title || "Check exercise availability"}</h3>
+                    <p>{pathDone ? "Review any topic to practise again." : next
+                      ? next.assessment ? "Pass the final assessment to earn its milestone." : "Solve every exercise in a module to earn its milestone."
+                      : "Open a module to check access and verification requirements."}</p>
+                  </div>
+                  {next?.assessment && <StartAssessment unit={next} />}
+                  {next && !next.assessment && <Link className="learning-primary-button" to={modulePath(next)}>
+                    {next.status === "in-progress" ? "Continue module" : "Start module"}
+                  </Link>}
+                </div>
+              )}
               {modules.length ? (
                 <div className="learning-module-list">
-                  {modules.map((module, index) => {
-                    const itemState = getModuleState(module, index);
+                  {steps.map((module, index) => {
+                    if (module.assessment) return <AssessmentCard key={module.id} unit={module} />;
                     const accent = getModuleAccent(index);
                     const moduleQuestions = Number(module.questionCount || 0);
 
                     return (
                       <article
                         className="learning-module-card"
-                        data-status={itemState.status}
+                        data-status={module.status}
                         key={module.id}
                         style={{
-                          borderColor: itemState.status === "completed" ? `${accent.strong}40` : "rgba(148, 163, 184, 0.25)",
-                          background: itemState.status === "locked" ? "rgba(248, 250, 252, 0.8)" : "#ffffff",
+                          borderColor: module.status === "completed" ? `${accent.strong}40` : "rgba(148, 163, 184, 0.25)",
+                          background: module.status === "locked" ? "rgba(248, 250, 252, 0.8)" : "#ffffff",
                         }}
                       >
                         <div className="learning-module-card__icon" style={{ background: accent.soft, color: accent.strong }}>
-                          {module.icon || getFallbackIcon(module.title, module.slug || "M")}
+                          {String(module.index).padStart(2, "0")}
                         </div>
 
                         <div className="learning-module-card__content">
                           <div className="learning-module-card__header">
                             <div>
+                              {module.level && <span className="roadmap-level">{module.level}</span>}
                               <h3>{module.title}</h3>
-                              <p>{buildModuleDescription(module, module.title)}</p>
+                              <TopicGoal unit={module} />
                             </div>
-                            <span className={`learning-module-chip learning-module-chip--${itemState.status}`}>
-                              {itemState.label}
+                            <span className={`learning-module-chip learning-module-chip--${module.status}`}>
+                              {labels[module.status]}
                             </span>
                           </div>
 
                           <div className="learning-module-card__meta">
-                            <span>{moduleQuestions} question{moduleQuestions === 1 ? "" : "s"}</span>
-                            <span>{itemState.progress}% complete</span>
+                            <span>{module.solvedCount} / {moduleQuestions} solved</span>
+                            <span>{module.progress}% complete</span>
                           </div>
 
-                          <div className="learning-progress" aria-label={`${module.title} progress`}>
-                            <span style={{ width: `${itemState.progress}%`, background: itemState.status === "locked" ? "#cbd5e1" : accent.strong }} />
+                          <div className="learning-progress" role="progressbar" aria-valuenow={module.progress} aria-label={`${module.title} progress`}>
+                            <span style={{ width: `${module.progress}%`, background: module.status === "locked" ? "#cbd5e1" : accent.strong }} />
                           </div>
                         </div>
 
                         <div className="learning-module-card__actions">
                           <button
                             className="learning-primary-button"
-                            disabled={itemState.status === "locked"}
-                            onClick={() => handleStartModule(module, index)}
+                            disabled={module.status === "locked" || !moduleQuestions}
+                            onClick={() => handleStartModule(module)}
                             type="button"
                           >
-                            {itemState.status === "completed" ? "Review module" : "Start module"}
+                            {!moduleQuestions ? "Coming soon" : module.status === "completed" ? "Review module" : module.status === "in-progress" ? "Continue module" : "Start module"}
                           </button>
                         </div>
                       </article>
@@ -536,6 +455,7 @@ export default function PracticeLearningPath() {
           </>
         ) : (
           <section className="learning-module-details">
+            {resumeError && <p role="status">Could not save this module to your dashboard.</p>}
             <Link className="learning-back" to={`/practice/${language.slug}`}>
               ← {language.name} modules
             </Link>
@@ -550,25 +470,33 @@ export default function PracticeLearningPath() {
                     {renderIcon(activeModule?.icon || language?.icon, activeModule?.title || language?.name)}
                   </span>
                   <div>
-                    <p className="learning-section-heading__eyebrow">Module</p>
+                    <p className="learning-section-heading__eyebrow">Module {activeModule.index} {activeModule.level && " / " + activeModule.level}</p>
                     <h2>{activeModule?.title}</h2>
                   </div>
                 </div>
-                <span className="learning-section-badge">{questions.length} questions</span>
+                <span className="learning-section-badge">{questions.filter(item => item.completed).length} / {questions.length} solved</span>
               </div>
 
-              <p className="learning-module-detail-card__description">
-                {activeModule?.description || buildModuleDescription(activeModule, activeModule?.title || "Module")}
-              </p>
+              <div className="learning-module-detail-card__description">
+                {activeModule.objective && activeModule.description && <p>{activeModule.description}</p>}
+                <TopicGoal unit={activeModule} />
+              </div>
+              {questions.length > 0 && <div className="roadmap-guide">
+                <div>
+                  <span>{activeModule.completed ? "Milestone earned" : "Next exercise"}</span>
+                  <h3>{activeModule.completed ? (pathDone ? "Path complete" : next?.title || "Module complete")
+                    : exercise?.question.title || "Check access or verification requirements below"}</h3>
+                </div>
+                {activeModule.completed && next?.assessment && <StartAssessment unit={next} />}
+                {activeModule.completed && next && !next.assessment && <Link className="learning-primary-button" to={modulePath(next)}>Next module</Link>}
+                {!activeModule.completed && exercise && <Link className="learning-primary-button" to={exercisePath(exercise)}>Solve exercise</Link>}
+              </div>}
 
               {questions.length ? (
                 <div className="learning-question-list">
                   {questions.map((item, index) => {
                     const question = item.question || {};
-                    const target =
-                      item.questionType === "practice"
-                        ? `/practice-question/${item.questionId}`
-                        : `/problem/${question.slug || item.problemId}`;
+                    const target = exercisePath(item);
 
                     const content = (
                       <>
@@ -577,6 +505,7 @@ export default function PracticeLearningPath() {
                           <strong>{question.title || question.name || "Practice question"}</strong>
                           <small>
                             {question.difficulty || "Practice"}
+                            {item.completed ? " - Solved" : question.hiddenTestCaseCount === 0 ? " - No verification tests" : ""}
                             {question.tags?.length ? ` • ${question.tags.join(", ")}` : ""}
                           </small>
                         </div>

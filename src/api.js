@@ -2,19 +2,22 @@ const API_BASE_URL = (
   import.meta.env.VITE_API_BASE_URL || ""
 ).replace(/\/+$/, "");
 
-const apiUrl = (path) =>
-  /^https?:\/\//i.test(path) ? path : `${API_BASE_URL}${path}`;
+const apiUrl = (path) => {
+  if (!path.startsWith("/api/")) throw new Error("Expected an API path.");
+  return API_BASE_URL + path;
+};
 
 const CONNECTION_ERROR_MESSAGE =
   "Unable to connect to server. Please try again.";
 const REQUEST_TIMEOUT_MS = 30000;
-const USER_TOKEN_KEY = "onlineQuizAuthToken";
-const ADMIN_TOKEN_KEY = "onlineQuizAdminToken";
-
 const isAdminRequest = (path, method) => {
   const parsedUrl = new URL(path, window.location.origin);
   const pathname = parsedUrl.pathname;
   const requestMethod = method.toUpperCase();
+
+  if (/^\/api\/(problems|practice-question-data)\/[^/]+\/(verify-solution|submit-solution|unlock-solution)$/.test(pathname)) {
+    return false;
+  }
 
   if (
     pathname.startsWith("/api/premium/admin/") ||
@@ -53,21 +56,20 @@ const isAdminRequest = (path, method) => {
 };
 
 export const apiFetch = async (path, options = {}) => {
-  const { timeoutMs = REQUEST_TIMEOUT_MS, ...fetchOptions } = options;
+  const {
+    timeoutMs = REQUEST_TIMEOUT_MS,
+    authRole,
+    ...fetchOptions
+  } = options;
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
   const externalSignal = fetchOptions.signal;
-  const { authRole, ...fetchOptions } = options;
   const headers = new Headers(fetchOptions.headers || {});
   const role =
     authRole ||
     (isAdminRequest(path, fetchOptions.method || "GET") ? "admin" : "user");
-  const tokenKey = role === "admin" ? ADMIN_TOKEN_KEY : USER_TOKEN_KEY;
-  const token =
-    typeof window !== "undefined" ? window.localStorage.getItem(tokenKey) : null;
-  if (token && !headers.has("Authorization")) {
-    headers.set("Authorization", `Bearer ${token}`);
-  }
+  headers.set("X-Session-Role", role);
+  headers.set("X-CSRF-Protection", "1");
   const abortFromExternalSignal = () => controller.abort();
 
   if (externalSignal) {
@@ -82,7 +84,10 @@ export const apiFetch = async (path, options = {}) => {
 
   try {
     return await fetch(apiUrl(path), {
-      ...options,
+      ...fetchOptions,
+      credentials: "include",
+      redirect: "error",
+      headers,
       signal: controller.signal,
     });
   } catch (error) {
@@ -96,3 +101,9 @@ export const apiFetch = async (path, options = {}) => {
     externalSignal?.removeEventListener("abort", abortFromExternalSignal);
   }
 };
+
+export async function readSession(signal) {
+  const response = await apiFetch("/api/auth/session", { signal, cache: "no-store" });
+  if (!response.ok) throw new Error("Could not check your session. Please try again.");
+  return response.json();
+}

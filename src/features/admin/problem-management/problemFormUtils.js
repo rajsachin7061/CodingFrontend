@@ -14,6 +14,7 @@ export const emptyProblemForm = {
   outputFormat: "",
   sampleTestCases: [{ ...emptyTestCase }],
   hiddenTestCases: [{ ...emptyTestCase }],
+  hints: ["", "", ""],
   explanation: "",
   starterCodeTemplate: "",
   solution: "",
@@ -31,6 +32,7 @@ export const toSlug = (value) =>
 export const normalizeProblemForm = (problem = {}) => ({
   ...emptyProblemForm,
   ...problem,
+  hints: emptyProblemForm.hints.map((_, index) => problem.hints?.[index] || ""),
   description: problem.description || problem.statement || "",
   tags: Array.isArray(problem.tags) ? problem.tags.join(", ") : problem.tags || "",
   sampleTestCases: problem.sampleTestCases?.length
@@ -46,6 +48,14 @@ export const normalizeProblemForm = (problem = {}) => ({
 });
 
 export const buildProblemPayload = (form) => ({
+  // Global edits replace these fields even though the form has no controls for them.
+  ...(form.id && {
+    programmingLanguage: form.programmingLanguage,
+    starterCode: form.starterCode,
+    notes: form.notes,
+    timeLimit: form.timeLimit,
+    memoryLimit: form.memoryLimit,
+  }),
   title: form.title.trim(),
   slug: form.slug.trim() || toSlug(form.title),
   difficulty: form.difficulty,
@@ -61,6 +71,7 @@ export const buildProblemPayload = (form) => ({
   hiddenTestCases: form.hiddenTestCases.filter(
     (item) => item.input.trim() || item.output.trim() || item.explanation.trim(),
   ),
+  hints: (form.hints || []).map(hint => hint.trim()),
   explanation: form.explanation.trim(),
   starterCodeTemplate: form.starterCodeTemplate.trim(),
   solution: form.solution.trim(),

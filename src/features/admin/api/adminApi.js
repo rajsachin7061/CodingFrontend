@@ -1,7 +1,7 @@
 import { apiFetch } from "../../../api";
 
-const jsonRequest = async (path, options = {}) => {
-  const response = await apiFetch(path, options);
+export const jsonRequest = async (path, options = {}) => {
+  const response = await apiFetch(path, { ...options, authRole: "admin" });
   const payload = await response.json().catch(() => ({}));
 
   if (!response.ok) {
