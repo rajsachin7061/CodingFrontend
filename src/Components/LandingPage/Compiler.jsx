@@ -1,5 +1,6 @@
 /* eslint-disable react/prop-types */
 import { useEffect, useMemo, useRef, useState } from "react";
+import { previewDocument, runJavaScript } from "../../browserCompiler";
 import CodeMirror from "@uiw/react-codemirror";
 import { cpp } from "@codemirror/lang-cpp";
 import { css } from "@codemirror/lang-css";
@@ -94,10 +95,10 @@ int main() {
   </head>
   <body>
     <h1>Hello, Coder!</h1>
-    <button onclick="document.querySelector('p').textContent = 'Button clicked!'">
-      Click me
-    </button>
-    <p>HTML, CSS and JavaScript preview runs here.</p>
+    <details>
+      <summary>Click me</summary>
+      <p>HTML and CSS preview runs here. Use the JavaScript editor for scripts.</p>
+    </details>
   </body>
 </html>`,
   },
@@ -157,8 +158,7 @@ function Compiler({ onLogout, onToggleTheme, theme, user }) {
   const [output, setOutput] = useState("Choose a language, write code, then click Run Code.");
   const [previewHtml, setPreviewHtml] = useState("");
   const [isRunning, setIsRunning] = useState(false);
-  const frameRef = useRef(null);
-  const timeoutRef = useRef(null);
+  const runRef = useRef(null);
 
   const config = languageConfigs[language];
   const code = codeByLanguage[language];
@@ -167,11 +167,8 @@ function Compiler({ onLogout, onToggleTheme, theme, user }) {
   const extensions = useMemo(() => [config.extension], [config]);
 
   const clearRun = () => {
-    window.clearTimeout(timeoutRef.current);
-    if (frameRef.current) {
-      frameRef.current.remove();
-      frameRef.current = null;
-    }
+    runRef.current?.abort();
+    runRef.current = null;
   };
 
   useEffect(() => clearRun, []);
@@ -186,77 +183,12 @@ function Compiler({ onLogout, onToggleTheme, theme, user }) {
 
   const changeLanguage = (event) => {
     const nextLanguage = event.target.value;
+    clearRun();
+    setIsRunning(false);
     setLanguage(nextLanguage);
     setPreviewHtml("");
     setOutput(`Ready to run ${languageConfigs[nextLanguage].label}.`);
   };
-
-  const runJavaScript = () =>
-    new Promise((resolve) => {
-      clearRun();
-      const frame = document.createElement("iframe");
-      const runId = crypto.randomUUID?.() || String(Date.now());
-      const safeCode = JSON.stringify(code).replace(/<\//g, "<\\/");
-      frame.sandbox = "allow-scripts";
-      frame.style.display = "none";
-      frameRef.current = frame;
-
-      const handleMessage = (event) => {
-        if (event.data?.runId !== runId) {
-          return;
-        }
-
-        window.removeEventListener("message", handleMessage);
-        clearRun();
-        resolve(event.data.output || "Code ran successfully with no output.");
-      };
-
-      window.addEventListener("message", handleMessage);
-
-      timeoutRef.current = window.setTimeout(() => {
-        window.removeEventListener("message", handleMessage);
-        clearRun();
-        resolve("Execution stopped: code took too long to finish.");
-      }, 3000);
-
-      frame.srcdoc = `
-        <script>
-          const lines = [];
-          const print = (...values) => {
-            lines.push(values.map((value) => {
-              if (typeof value === "string") return value;
-              try {
-                return JSON.stringify(value, null, 2);
-              } catch {
-                return String(value);
-              }
-            }).join(" "));
-          };
-
-          console.log = print;
-          console.warn = (...values) => print("Warning:", ...values);
-          console.error = (...values) => print("Error:", ...values);
-          window.onerror = (message, source, line, column) => {
-            lines.push("Error: " + message + " at line " + line + ":" + column);
-            parent.postMessage({ runId: ${JSON.stringify(runId)}, output: lines.join("\\n") }, "*");
-            return true;
-          };
-
-          try {
-            const result = Function(${safeCode})();
-            if (result !== undefined) {
-              print(result);
-            }
-            parent.postMessage({ runId: ${JSON.stringify(runId)}, output: lines.join("\\n") }, "*");
-          } catch (error) {
-            lines.push(error?.stack || String(error));
-            parent.postMessage({ runId: ${JSON.stringify(runId)}, output: lines.join("\\n") }, "*");
-          }
-        </script>
-      `;
-
-      document.body.appendChild(frame);
-    });
 
   const runServerCode = async () => {
     const response = await runApiFetch("/api/compile", {
@@ -275,11 +207,15 @@ function Compiler({ onLogout, onToggleTheme, theme, user }) {
 
   const runPreview = () => {
     const nextPreview = language === "css" ? getCssPreview(code) : code;
-    setPreviewHtml(nextPreview);
+    setPreviewHtml(previewDocument(nextPreview));
     return "Preview updated.";
   };
 
   const runCode = async () => {
+    clearRun();
+    const controller = new AbortController();
+    runRef.current = controller;
+    const { signal } = controller;
     setIsRunning(true);
     setOutput("Running...");
     setPreviewHtml("");
@@ -289,17 +225,23 @@ function Compiler({ onLogout, onToggleTheme, theme, user }) {
         ? runPreview()
         : serverLanguages.has(language)
           ? await runServerCode()
-          : await runJavaScript();
+          : await runJavaScript(code, signal);
+      if (signal.aborted) return;
 
       setOutput(nextOutput);
     } catch (error) {
-      setOutput(error?.message || "Could not run this code.");
+      if (!signal.aborted) setOutput(error?.message || "Could not run this code.");
     } finally {
-      setIsRunning(false);
+      if (runRef.current === controller) {
+        runRef.current = null;
+        setIsRunning(false);
+      }
     }
   };
 
   const resetCode = () => {
+    clearRun();
+    setIsRunning(false);
     updateCode(config.starter);
     setStdinByLanguage((current) => ({ ...current, [language]: config.stdin || "" }));
     setPreviewHtml("");
@@ -368,10 +310,10 @@ function Compiler({ onLogout, onToggleTheme, theme, user }) {
           <div className="compiler-card output-card">
             <div className="compiler-card-header">
               <strong>{previewLanguages.has(language) ? "Preview" : "Output"}</strong>
-              <span>{previewLanguages.has(language) ? "Browser" : "Console"}</span>
+              <span>{previewLanguages.has(language) ? "HTML/CSS only" : "Console"}</span>
             </div>
             {previewHtml ? (
-              <iframe className="compiler-preview" sandbox="allow-scripts" srcDoc={previewHtml} title="Code output preview" />
+              <iframe className="compiler-preview" sandbox="" referrerPolicy="no-referrer" srcDoc={previewHtml} title="Code output preview" />
             ) : (
               <pre className="compiler-output">{output}</pre>
             )}

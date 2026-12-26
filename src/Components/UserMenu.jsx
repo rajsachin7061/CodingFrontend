@@ -2,17 +2,35 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { pageRoutes } from "../pageRoutes";
+import { usePremiumModules } from "../features/premium/usePremiumModules";
 
 const getInitial = (name = "") => name.trim().charAt(0).toUpperCase() || "U";
+
+function MemberLink({ account, onClose }) {
+  const modules = usePremiumModules(account);
+  if (!modules.length) return null;
+  return <>
+    <Link className="menu-link-button" role="menuitem" onClick={onClose}
+      to={pageRoutes.premiumDashboard}>Premium Dashboard</Link>
+    <Link className="menu-link-button" role="menuitem" onClick={onClose}
+      to={pageRoutes.premiumLibrary}>Premium Library</Link>
+    <Link className="menu-link-button" role="menuitem" onClick={onClose}
+      to={pageRoutes.premiumRoadmaps}>Learning roadmaps</Link>
+    <Link className="menu-link-button" role="menuitem" onClick={onClose}
+      to={pageRoutes.premiumInterview}>Interview preparation</Link>
+  </>;
+}
 
 function UserMenu({ onLogout, user }) {
   const [isOpen, setIsOpen] = useState(false);
   const menuId = useId();
   const menuRef = useRef(null);
   const menuItems = [
+    { label: "Premium Plans", page: "premium" },
     { label: "Code Compiler", page: "compiler" },
     { label: "My Profile", page: "profile" },
     { label: "Edit Profile", page: "editProfile" },
+    { label: "Public profile", page: "publicSettings" },
     { label: "My Certificate", page: "certificate" },
     { label: "My Resume", page: "resume" },
   ];
@@ -92,6 +110,7 @@ function UserMenu({ onLogout, user }) {
             </div>
           </div>
 
+          <MemberLink account={user.id} onClose={closeMenu} />
           {menuItems.map((item) => (
             <Link
               className="menu-link-button"

@@ -160,6 +160,21 @@ export default function ProblemEditorForm({
         onUpdate={updateCase}
       />
 
+      <fieldset className="grid gap-3 rounded-xl border border-slate-200 p-4">
+        <legend className="px-2 font-semibold">Progressive hints</legend>
+        <p className="text-sm text-slate-600">
+          Students can reveal these in order. Leave a stage blank for automatic guidance.
+          Keep solutions and hidden tests out of hints.
+        </p>
+        {["Understand the task", "Choose an approach", "Check edge cases"].map((label, index) =>
+          <label className={labelClass} key={label}>
+            {index + 1}. {label}
+            <textarea className={fieldClass} rows={2} maxLength={1000} value={form.hints[index]}
+              onChange={event => updateForm("hints", form.hints.map((hint, i) =>
+                i === index ? event.target.value : hint))} />
+          </label>)}
+      </fieldset>
+
       <label className={labelClass}>
         Explanation
         <textarea
@@ -199,7 +214,7 @@ export default function ProblemEditorForm({
         </label>
       </div>
 
-      <div className="grid gap-4 lg:grid-cols-[1fr_180px]">
+      <div className="grid gap-4 lg:grid-cols-3">
         <label className={labelClass}>
           Tags
           <input
@@ -218,6 +233,18 @@ export default function ProblemEditorForm({
           >
             <option value="published">Published</option>
             <option value="draft">Draft</option>
+          </select>
+        </label>
+        <label className={labelClass}>
+          Premium access
+          <select
+            className={fieldClass}
+            onChange={(event) => updateForm("premiumModule", event.target.value)}
+            value={form.premiumModule}
+          >
+            <option value="">Free</option>
+            <option value="DSA">DSA Premium</option>
+            <option value="PRACTICE">Practice Premium</option>
           </select>
         </label>
       </div>

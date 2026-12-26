@@ -6,8 +6,8 @@ dist/
 
 # local env files
 .env
-.env.local
-.env.*.local
+.env.*
+!.env.example
 
 # editor directories and files
 .vscode/
@@ -18,3 +18,8 @@ dist/
 *.sln
 *.sw?
 .AdminAcess.jsx
+*.log
+*.pem
+*.key
+*.p12
+*.pfx

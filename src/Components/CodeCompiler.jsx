@@ -1,5 +1,10 @@
+import { debuggingHint } from "../hints";
+import { sampleResult, verificationMessage } from "../testCases";
+import WorkspaceEditor from "./WorkspaceEditor";
 /* eslint-disable react/prop-types */
 import { useEffect, useMemo, useRef, useState } from "react";
+import { previewDocument, runJavaScript } from "../browserCompiler";
+import { draftWriter, openWorkspace } from "../workspace";
 import CodeMirror from "@uiw/react-codemirror";
 import { cpp } from "@codemirror/lang-cpp";
 import { css } from "@codemirror/lang-css";
@@ -12,14 +17,6 @@ import { Link } from "react-router-dom";
 import { pageRoutes } from "../pageRoutes";
 import { apiFetch } from "../api";
 import UserMenu from "./UserMenu";
-
-const API_BASE_URL = (
-  import.meta.env.VITE_API_BASE_URL ||
-  (import.meta.env.DEV ? "" : "https://codingbackend-rdyv.onrender.com")
-).replace(/\/+$/, "");
-const API_FALLBACK_BASE_URL = "https://codingbackend-rdyv.onrender.com";
-const apiUrl = (path) => `${API_BASE_URL}${path}`;
-const fallbackApiUrl = (path) => `${API_FALLBACK_BASE_URL}${path}`;
 
 const languageConfigs = {
   javascript: {
@@ -94,10 +91,10 @@ int main() {
   </head>
   <body>
     <h1>Hello, Coder!</h1>
-    <button onclick="document.querySelector('p').textContent = 'Button clicked!'">
-      Click me
-    </button>
-    <p>HTML, CSS and JavaScript preview runs here.</p>
+    <details>
+      <summary>Click me</summary>
+      <p>HTML and CSS preview runs here. Use the JavaScript editor for scripts.</p>
+    </details>
   </body>
 </html>`,
   },
@@ -152,31 +149,7 @@ const normalizeLanguageKey = (value) => {
   return normalized;
 };
 
-const runApiFetch = async (path, options) => {
-  const primaryUrl = apiUrl(path);
-  const response = await apiFetch(primaryUrl, options);
-
-  if (response.status !== 404) {
-    return response;
-  }
-
-  let isSameOrigin = false;
-
-  try {
-    const resolvedPrimaryUrl = new URL(primaryUrl, window.location.origin);
-    isSameOrigin = resolvedPrimaryUrl.origin === window.location.origin;
-  } catch {
-    isSameOrigin = primaryUrl.startsWith("/");
-  }
-
-  if (!isSameOrigin) {
-    return response;
-  }
-
-  return apiFetch(fallbackApiUrl(path), options);
-};
-
-const readProgressiveVerification = async (response, onEvent) => {
+const readProgressiveVerification = async (response, signal, onEvent) => {
   if (!response.body) {
     throw new Error(
       "Progressive verification is not supported by this browser.",
@@ -184,6 +157,8 @@ const readProgressiveVerification = async (response, onEvent) => {
   }
 
   const reader = response.body.getReader();
+  const cancel = () => reader.cancel().catch(() => {});
+  signal.addEventListener("abort", cancel, { once: true });
   const decoder = new TextDecoder();
   let buffer = "";
   let finalResult = null;
@@ -205,16 +180,21 @@ const readProgressiveVerification = async (response, onEvent) => {
     }
   };
 
-  while (true) {
-    const { done, value } = await reader.read();
-    buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
-    const lines = buffer.split("\n");
-    buffer = lines.pop() || "";
-    lines.forEach(processLine);
+  try {
+    while (!signal.aborted) {
+      const { done, value } = await reader.read();
+      buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
+      const lines = buffer.split("\n");
+      buffer = lines.pop() || "";
+      lines.forEach(processLine);
 
-    if (done) {
-      break;
+      if (done) {
+        break;
+      }
     }
+  } finally {
+    signal.removeEventListener("abort", cancel);
+    reader.releaseLock();
   }
 
   processLine(buffer);
@@ -252,27 +232,157 @@ const getCssPreview = (code) => `<!doctype html>
   </body>
 </html>`;
 
-function CodeCompiler({
+const emptyStarterCode = {};
+
+function CodeCompiler(props) {
+  const account = props.user?.id;
+  if (!account || !props.workspace) return <Editor {...props} />;
+  const path = "/api/learning/workspace/" + props.workspace;
+  return <SavedEditor key={account + path} account={account} path={path} editorProps={props} />;
+}
+
+function SavedEditor({ account, path, editorProps }) {
+  const [saved, setSaved] = useState(null);
+  const [status, setStatus] = useState("loading");
+  const [retry, setRetry] = useState(0);
+  const writer = useRef(null);
+  const [editorVersion, setEditorVersion] = useState(0);
+  const [resolving, setResolving] = useState(false);
+  const [resolveError, setResolveError] = useState(false);
+  const session = useRef(null);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    const notify = value => { if (!signal.aborted) setStatus(value); };
+    function restore(data) {
+      if (signal.aborted || !data) return;
+      writer.current = draftWriter(path, account, data, notify);
+      setSaved(data);
+      if (data.conflict) notify("conflict");
+      else if (data.recovery) writer.current.flush();
+      else notify(data.revision ? "restored" : "ready");
+    }
+    session.current = { signal, restore };
+    openWorkspace(path, account, signal).then(restore).catch(() => notify("unavailable"));
+    const flush = () => writer.current?.flush();
+    const finish = () => writer.current?.flush(true);
+    const onVisibility = () => { if (document.hidden) finish(); };
+    const shortcut = event => {
+      if (writer.current && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
+        event.preventDefault();
+        flush();
+      }
+    };
+    window.addEventListener("online", flush, { signal });
+    window.addEventListener("keydown", shortcut, { signal });
+    window.addEventListener("pagehide", finish, { signal });
+    document.addEventListener("visibilitychange", onVisibility, { signal });
+    return () => {
+      controller.abort();
+      writer.current?.close();
+      writer.current = null;
+    };
+  }, [account, path, retry]);
+
+  useEffect(() => {
+    if (saved || status !== "unavailable") return;
+    const reconnect = () => {
+      setStatus("loading");
+      setRetry(value => value + 1);
+    };
+    window.addEventListener("online", reconnect);
+    return () => window.removeEventListener("online", reconnect);
+  }, [saved, status]);
+
+  async function resolve(keepLocal) {
+    const { signal, restore } = session.current;
+    setResolving(true);
+    setResolveError(false);
+    try {
+      const data = await writer.current.resolve(keepLocal, signal);
+      if (!data || signal.aborted) return;
+      writer.current.close();
+      setEditorVersion(value => value + 1);
+      restore(data);
+    } catch {
+      if (!signal.aborted) setResolveError(true);
+    } finally {
+      if (!signal.aborted) setResolving(false);
+    }
+  }
+
+  useEffect(() => {
+    if (!["error", "conflict", "retrying"].includes(status)) return;
+    const warn = event => {
+      event.preventDefault();
+      event.returnValue = true;
+    };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [status]);
+
+  if (!saved) return <div className="compiler-loading" role="status">
+    {status === "unavailable" ? <>Could not restore your draft.{" "}
+      <button type="button" onClick={() => { setStatus("loading"); setRetry(n => n + 1); }}>Retry</button>{" "}
+      <button type="button" onClick={() => setSaved({})}>Continue without saving</button>
+    </> : "Restoring editor..."}
+  </div>;
+
+  const messages = {
+    ready: "Autosave on", restored: "Draft restored", pending: "Saving...", saved: "Saved",
+    unavailable: "Autosave off", error: "Not saved. Check your connection or draft size.",
+    retrying: "Not saved yet. Retrying automatically.",
+    conflict: "Another session saved a different draft. Autosave paused.",
+  };
+  return <Editor key={editorVersion} {...editorProps} saveBlocked={resolving || ["conflict", "unavailable", "retrying", "error"].includes(status)} drafts={saved.drafts} writer={writer.current}
+    preferredLanguage={saved.language || editorProps.preferredLanguage}
+    saveStatus={<small role="status" title="Save now with Ctrl+S or Command+S">{messages[status]}{" "}
+      {["error", "retrying"].includes(status) &&
+        <button type="button" onClick={() => writer.current.flush()}>Retry save</button>}
+      {status === "conflict" && <>
+        <button type="button" disabled={resolving} onClick={() => resolve(true)}>Keep my edits</button>{" "}
+        <button type="button" disabled={resolving} onClick={() => resolve(false)}>Load saved draft</button>
+        {resolveError && " Could not check the server draft. Try again."}
+      </>}
+    </small>} />;
+}
+
+function Editor({
+  drafts = emptyStarterCode,
+  writer,
+  saveStatus,
   onLogout,
   onToggleTheme,
   theme,
   user,
   preferredLanguage,
   problemId,
+  questionSource = "problem",
+  contestAttemptId,
+  assessment,
   sampleInput,
-  starterCode = {},
+  starterCode = emptyStarterCode,
   hiddenTestCases = [],
   hiddenTestCaseCount,
-  onVerificationStateChange,
-  onCodeStateChange,
+  samples,
   onSolutionSubmitted,
+  restoreRef,
+  mentorRef,
+  onMentorLanguage,
+  onHintChange,
+  onOpenHint,
+  saveBlocked,
 }) {
-  const [language, setLanguage] = useState("javascript");
+  const [language, setLanguage] = useState(() => {
+    const preferred = normalizeLanguageKey(preferredLanguage);
+    return Object.hasOwn(languageConfigs, preferred) ? preferred : problemId ? "python" : "javascript";
+  });
   const [codeByLanguage, setCodeByLanguage] = useState(() =>
     Object.fromEntries(
       Object.entries(languageConfigs).map(([key, config]) => [
         key,
-        starterCode[key] || config.starter,
+        drafts[key]?.code ?? (starterCode[key] || config.starter),
       ]),
     ),
   );
@@ -280,20 +390,18 @@ function CodeCompiler({
     Object.fromEntries(
       Object.entries(languageConfigs).map(([key, config]) => [
         key,
-        sampleInput !== undefined ? sampleInput : config.stdin || "",
+        drafts[key]?.stdin ?? (sampleInput !== undefined ? sampleInput : config.stdin || ""),
       ]),
     ),
   );
   const [output, setOutput] = useState(
     "Choose a language, write code, then click Run Code.",
   );
+  const [results, setResults] = useState([]);
+  const [runError, setRunError] = useState(null);
   const [previewHtml, setPreviewHtml] = useState("");
   const [isRunning, setIsRunning] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const [codeState, setCodeState] = useState({
-    language,
-    code: languageConfigs[language].starter,
-  });
   const [verificationState, setVerificationState] = useState({
     status: "idle",
     passed: 0,
@@ -302,32 +410,66 @@ function CodeCompiler({
     message: "",
     canSubmit: false,
   });
-  const frameRef = useRef(null);
-  const timeoutRef = useRef(null);
+  const runRef = useRef(null);
+  const onRunning = assessment?.onRunning;
+  useEffect(() => {
+    onRunning?.(isRunning);
+    return () => onRunning?.(false);
+  }, [isRunning, onRunning]);
+  const guidance = isRunning || isSubmitting ? "" : debuggingHint(results, runError,
+    verificationState.status === "failed" && verificationState.hiddenFailed, language);
+  useEffect(() => { onHintChange?.(guidance); }, [guidance, onHintChange]);
 
   const config = languageConfigs[language];
   const code = codeByLanguage[language];
+  useEffect(() => {
+    onMentorLanguage?.(config.label);
+  }, [config.label, onMentorLanguage]);
+
+  useEffect(() => {
+    if (!mentorRef) return;
+    const failure = results.find(row => row.status === "failed" || row.status === "error");
+    let run;
+    if (!isRunning && !isSubmitting) {
+      if (failure?.status === "failed") {
+        run = { kind: "wrong-answer", sample: failure.index + 1, line: failure.line,
+          actual: failure.actual?.slice(0, 400) };
+      } else if (failure?.errorType || runError) {
+        run = { kind: failure?.errorType || runError };
+      } else if (verificationState.hiddenFailed) {
+        run = { kind: "hidden-failure" };
+      } else if (verificationState.status === "passed") {
+        run = { kind: "passed" };
+      }
+    }
+    mentorRef.current = { language, code, run };
+    return () => { mentorRef.current = null; };
+  }, [mentorRef, language, code, results, runError, verificationState, isRunning, isSubmitting]);
+
   const stdin = stdinByLanguage[language] || "";
   const editorTheme = theme === "dark" ? oneDark : "light";
   const extensions = useMemo(() => [config.extension], [config]);
 
   const clearRun = () => {
-    window.clearTimeout(timeoutRef.current);
-    if (frameRef.current) {
-      frameRef.current.remove();
-      frameRef.current = null;
-    }
+    runRef.current?.abort();
+    runRef.current = null;
   };
 
-  useEffect(() => clearRun, []);
+  useEffect(() => {
+    setIsRunning(false);
+    setPreviewHtml("");
+    return clearRun;
+  }, [problemId]);
 
   useEffect(() => {
     const nextLanguage = normalizeLanguageKey(preferredLanguage);
 
-    if (!nextLanguage || !languageConfigs[nextLanguage]) {
+    if (!Object.hasOwn(languageConfigs, nextLanguage)) {
       return;
     }
 
+    clearRun();
+    setIsRunning(false);
     setLanguage(nextLanguage);
     setPreviewHtml("");
     setOutput(`Ready to run ${languageConfigs[nextLanguage].label}.`);
@@ -340,36 +482,56 @@ function CodeCompiler({
 
     setStdinByLanguage((current) =>
       Object.fromEntries(
-        Object.keys(languageConfigs).map((key) => [key, sampleInput]),
+        Object.keys(languageConfigs).map((key) => [key, drafts[key]?.stdin ?? sampleInput]),
       ),
     );
-  }, [problemId, sampleInput]);
+  }, [problemId, sampleInput, drafts]);
 
   useEffect(() => {
     setCodeByLanguage(
       Object.fromEntries(
         Object.entries(languageConfigs).map(([key, config]) => [
           key,
-          starterCode[key] || config.starter,
+          drafts[key]?.code ?? (starterCode[key] || config.starter),
         ]),
       ),
     );
-  }, [problemId, starterCode]);
+  }, [problemId, starterCode, drafts]);
 
   const updateVerificationState = (nextState) => {
     setVerificationState((current) => {
       const nextValue = {
         ...current,
+        hiddenFailed: false,
         ...(typeof nextState === "function" ? nextState(current) : nextState),
       };
-      onVerificationStateChange?.(nextValue);
       return nextValue;
     });
   };
 
-  const updateCode = (nextCode) => {
+  const stopRun = () => {
+    setResults([]);
+    setRunError(null);
+    clearRun();
+    setIsRunning(false);
+    setOutput("Run stopped.");
+    updateVerificationState({ status: "idle", passed: 0, total: 0, message: "", canSubmit: false });
+  };
+
+  function clearResults() {
+    setResults([]);
+    setRunError(null);
+    if (problemId && !contestAttemptId) {
+      setOutput("Run code to see the new output.");
+      setPreviewHtml("");
+    }
+  }
+
+  const updateCode = (nextCode, nextInput = stdin) => {
+    clearResults();
+    if (runRef.current) stopRun();
+    writer?.edit(language, { code: nextCode, stdin: nextInput });
     setCodeByLanguage((current) => ({ ...current, [language]: nextCode }));
-    setCodeState({ language, code: nextCode });
     updateVerificationState({
       status: "idle",
       passed: 0,
@@ -377,30 +539,28 @@ function CodeCompiler({
       message: "",
       canSubmit: false,
     });
-    onCodeStateChange?.({ language, code: nextCode });
   };
 
-  useEffect(() => {
-    const nextCode = codeByLanguage[language] || config.starter;
-    setCodeState({ language, code: nextCode });
-    onCodeStateChange?.({ language, code: nextCode });
-  }, [language, codeByLanguage, config.starter, onCodeStateChange]);
-
-  const updateStdin = (event) => {
+  const updateStdin = (value) => {
+    clearResults();
+    if (runRef.current) stopRun();
+    writer?.edit(language, { code, stdin: value });
     setStdinByLanguage((current) => ({
       ...current,
-      [language]: event.target.value,
+      [language]: value,
     }));
   };
 
   const changeLanguage = (event) => {
+    setResults([]);
+    setRunError(null);
     const nextLanguage = event.target.value;
-    const nextCode =
-      starterCode[nextLanguage] || languageConfigs[nextLanguage].starter;
+    writer?.edit(nextLanguage);
+    clearRun();
+    setIsRunning(false);
     setLanguage(nextLanguage);
     setPreviewHtml("");
     setOutput(`Ready to run ${languageConfigs[nextLanguage].label}.`);
-    setCodeState({ language: nextLanguage, code: nextCode });
     updateVerificationState({
       status: "idle",
       passed: 0,
@@ -408,81 +568,36 @@ function CodeCompiler({
       message: "",
       canSubmit: false,
     });
-    onCodeStateChange?.({ language: nextLanguage, code: nextCode });
   };
 
-  const runJavaScript = () =>
-    new Promise((resolve) => {
-      clearRun();
-      const frame = document.createElement("iframe");
-      const runId = crypto.randomUUID?.() || String(Date.now());
-      const safeCode = JSON.stringify(code).replace(/<\//g, "<\\/");
-      frame.sandbox = "allow-scripts";
-      frame.style.display = "none";
-      frameRef.current = frame;
+  useEffect(() => {
+    if (!restoreRef) return;
+    restoreRef.current = (name, source) => {
+      const target = normalizeLanguageKey(name);
+      if (!Object.hasOwn(languageConfigs, target)) return "This language is unavailable.";
+      if (isRunning || isSubmitting) return "Wait for execution to finish.";
+      if (!writer || saveBlocked) return "Resolve draft saving before loading code.";
+      if (!window.confirm("Replace your " + languageConfigs[target].label +
+          " draft with this submission? The change will autosave.")) return "";
+      setLanguage(target);
+      setCodeByLanguage(current => ({ ...current, [target]: source }));
+      writer.edit(target, { code: source, stdin: stdinByLanguage[target] || "" });
+      setPreviewHtml("");
+      setResults([]);
+      setRunError(null);
+      setOutput("Submission loaded. Run code to verify it again.");
+      updateVerificationState({ status: "idle", canSubmit: false, passed: 0, total: 0, message: "" });
+      return "Loaded in editor.";
+    };
+    return () => { restoreRef.current = null; };
+  }, [restoreRef, writer, saveBlocked, isRunning, isSubmitting, stdinByLanguage]);
 
-      const handleMessage = (event) => {
-        if (event.data?.runId !== runId) {
-          return;
-        }
-
-        window.removeEventListener("message", handleMessage);
-        clearRun();
-        resolve(event.data.output || "Code ran successfully with no output.");
-      };
-
-      window.addEventListener("message", handleMessage);
-
-      timeoutRef.current = window.setTimeout(() => {
-        window.removeEventListener("message", handleMessage);
-        clearRun();
-        resolve("Execution stopped: code took too long to finish.");
-      }, 3000);
-
-      frame.srcdoc = `
-        <script>
-          const lines = [];
-          const print = (...values) => {
-            lines.push(values.map((value) => {
-              if (typeof value === "string") return value;
-              try {
-                return JSON.stringify(value, null, 2);
-              } catch {
-                return String(value);
-              }
-            }).join(" "));
-          };
-
-          console.log = print;
-          console.warn = (...values) => print("Warning:", ...values);
-          console.error = (...values) => print("Error:", ...values);
-          window.onerror = (message, source, line, column) => {
-            lines.push("Error: " + message + " at line " + line + ":" + column);
-            parent.postMessage({ runId: ${JSON.stringify(runId)}, output: lines.join("\\n") }, "*");
-            return true;
-          };
-
-          try {
-            const result = Function(${safeCode})();
-            if (result !== undefined) {
-              print(result);
-            }
-            parent.postMessage({ runId: ${JSON.stringify(runId)}, output: lines.join("\\n") }, "*");
-          } catch (error) {
-            lines.push(error?.stack || String(error));
-            parent.postMessage({ runId: ${JSON.stringify(runId)}, output: lines.join("\\n") }, "*");
-          }
-        </script>
-      `;
-
-      document.body.appendChild(frame);
-    });
-
-  const runServerCode = async () => {
-    const response = await runApiFetch("/api/compile", {
+  const runServerCode = async (signal, input = stdin) => {
+    const response = await apiFetch("/api/compile", {
+      signal,
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ language, code, stdin }),
+      body: JSON.stringify({ language, code, stdin: input }),
     });
     const payload = await response.json().catch(() => ({}));
 
@@ -490,16 +605,44 @@ function CodeCompiler({
       throw new Error(payload.message || "Could not run this code.");
     }
 
-    return `${payload.output}${payload.runtime ? `\n\nRuntime: ${payload.runtime}` : ""}`;
+    return payload;
   };
+
+  async function runSamples(signal) {
+    const rows = samples.map((_, index) => ({ index, status: "pending", label: "Waiting" }));
+    const publish = () => setResults([...rows]);
+    for (let i = 0; i < samples.length; i++) {
+      if (signal.aborted) return;
+      rows[i] = { index: i, status: "running", label: "Running" };
+      publish();
+      let stop = false;
+      try {
+        const response = await runServerCode(signal, String(samples[i].input ?? ""));
+        if (signal.aborted) return;
+        rows[i] = { index: i, ...sampleResult(samples[i], response) };
+        stop = response.errorType === "compile-time";
+      } catch (error) {
+        if (signal.aborted) return;
+        rows[i] = { index: i, status: "error", label: "Run unavailable", diagnostic: error.message };
+        stop = true;
+      }
+      if (stop) {
+        for (let j = i + 1; j < rows.length; j++) {
+          rows[j] = { index: j, status: "skipped", label: "Skipped" };
+        }
+      }
+      publish();
+      if (stop) return;
+    }
+  }
 
   const runPreview = () => {
     const nextPreview = language === "css" ? getCssPreview(code) : code;
-    setPreviewHtml(nextPreview);
+    setPreviewHtml(previewDocument(nextPreview));
     return "Preview updated.";
   };
 
-  const runVerification = async () => {
+  const runVerification = async (signal) => {
     const totalCases =
       typeof hiddenTestCaseCount === "number"
         ? hiddenTestCaseCount
@@ -528,12 +671,15 @@ function CodeCompiler({
     });
 
     try {
-      const response = await runApiFetch(
-        `/api/problems/${problemId}/verify-solution`,
+      const response = await apiFetch(
+        assessment ? assessment.path + '/verify-solution' :
+        `/api/${questionSource === "practice" ? "practice-question-data" : "problems"}/${encodeURIComponent(problemId)}/verify-solution`,
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ language, code, progressive: true }),
+          signal,
+          ...(assessment && { timeoutMs: 120000 }),
+          body: JSON.stringify({ language, code, progressive: !assessment, index: assessment?.index }),
         },
       );
 
@@ -542,35 +688,35 @@ function CodeCompiler({
         throw new Error(payload.message || "Could not verify this solution.");
       }
 
-      const finalResult = await readProgressiveVerification(response, (event) =>
-        updateVerificationProgress(event, updateVerificationState),
+      const finalResult = assessment ? await response.json() : await readProgressiveVerification(response, signal, (event) =>
+        !signal.aborted && updateVerificationProgress(event, updateVerificationState),
       );
 
+      if (signal.aborted) return;
+      if (finalResult.error) throw new Error(finalResult.error);
       const passed = Number(finalResult.passedCount || 0);
       const total = Number(finalResult.totalCount || 0);
       const allPassed = Boolean(
         total > 0 && finalResult.allPassed && passed === total,
       );
-      const nextMessage = allPassed
-        ? "✅ All test cases verified successfully.\nYou can now submit your solution."
-        : "❌ Test cases failed.\nPlease check your logic and try again.";
+      const nextMessage = verificationMessage(passed, total, allPassed);
 
       updateVerificationState({
         status: allPassed ? "passed" : "failed",
+        hiddenFailed: !allPassed && total > 0 && passed < total,
         passed,
         total,
         currentTest: 0,
         message: nextMessage,
         canSubmit: allPassed,
       });
-    } catch {
+    } catch (error) {
+      if (signal.aborted) return;
       updateVerificationState({
         status: "failed",
-        passed: 0,
         total: totalCases,
         currentTest: 0,
-        message:
-          "❌ Test cases failed.\nPlease check your logic and try again.",
+        message: "Verification interrupted. " + (error?.message || "Please try again later."),
         canSubmit: false,
       });
     }
@@ -585,6 +731,7 @@ function CodeCompiler({
       return;
     }
 
+    if (isRunning || isSubmitting) return;
     if (!verificationState.canSubmit) {
       updateVerificationState({
         status: "failed",
@@ -594,28 +741,35 @@ function CodeCompiler({
     }
 
     setIsSubmitting(true);
+    assessment?.busy(true);
     updateVerificationState({
       status: "running",
       message: "Submitting...",
+      canSubmit: false,
     });
 
     try {
-      const response = await runApiFetch(
-        `/api/problems/${problemId}/submit-solution`,
+      const response = await apiFetch(
+        assessment ? assessment.path + "/submit-solution" :
+        `/api/${questionSource === "practice" ? "practice-question-data" : "problems"}/${encodeURIComponent(problemId)}/submit-solution`,
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            language: codeState.language,
-            code: codeState.code,
-            userEmail: user?.email || "",
-            username: user?.name || "",
+            language,
+            code,
+            contestAttemptId,
+            index: assessment?.index,
           }),
         },
       );
       const payload = await response.json().catch(() => ({}));
 
       if (!response.ok) {
+        if (payload.submission?.status === "Failed") {
+          updateVerificationState({ passed: payload.passedCount, total: payload.totalCount });
+          if (!contestAttemptId) onSolutionSubmitted?.();
+        }
         throw new Error(payload.message || "Could not submit this solution.");
       }
 
@@ -623,6 +777,8 @@ function CodeCompiler({
         status: "passed",
         message: "✅ Solution submitted and accepted.",
       });
+      setResults([]);
+      setRunError(null);
       setOutput(payload.message || "Solution accepted.");
       await onSolutionSubmitted?.();
     } catch (error) {
@@ -632,32 +788,61 @@ function CodeCompiler({
       });
     } finally {
       setIsSubmitting(false);
+      assessment?.busy(false);
     }
   };
 
-  const runCode = async () => {
+  const runCode = async (samplesOnly = false) => {
+    if (isSubmitting || runRef.current) return;
+    updateVerificationState({ status: "idle", passed: 0, total: 0, message: "", canSubmit: false });
+    const controller = new AbortController();
+    runRef.current = controller;
+    const { signal } = controller;
     setIsRunning(true);
+    setResults([]);
+    setRunError(null);
     setOutput("Running...");
     setPreviewHtml("");
 
     try {
-      const nextOutput = previewLanguages.has(language)
-        ? runPreview()
-        : serverLanguages.has(language)
-          ? await runServerCode()
-          : await runJavaScript();
-
-      setOutput(nextOutput);
-      await runVerification();
+      if (samplesOnly === true) {
+        await runSamples(signal);
+        return;
+      }
+      if (serverLanguages.has(language)) {
+        const result = await runServerCode(signal);
+        if (signal.aborted) return;
+        setRunError(result.errorType || null);
+        const index = samples?.findIndex(sample => String(sample.input ?? "") === stdin) ?? -1;
+        if (index >= 0) {
+          setResults([{ index, ...sampleResult(samples[index], result) }]);
+        }
+        setOutput(result.output + (result.runtime ? "\n\nRuntime: " + result.runtime : ""));
+        if (result.errorType === "compile-time") {
+          updateVerificationState({ status: "failed", message: "Fix compilation errors before verification." });
+          return;
+        }
+      } else {
+        const nextOutput = previewLanguages.has(language) ? runPreview() : await runJavaScript(code, signal);
+        if (signal.aborted) return;
+        setOutput(nextOutput);
+      }
+      await runVerification(signal);
     } catch (error) {
-      setOutput(error?.message || "Could not run this code.");
+      if (!signal.aborted) setOutput(error?.message || "Could not run this code.");
     } finally {
-      setIsRunning(false);
+      if (runRef.current === controller) {
+        runRef.current = null;
+        setIsRunning(false);
+      }
     }
   };
 
   const resetCode = () => {
-    updateCode(starterCode[language] || config.starter);
+    if (isSubmitting) return;
+    clearRun();
+    setIsRunning(false);
+    updateCode(starterCode[language] || config.starter, sampleInput ?? (config.stdin || ""));
     setStdinByLanguage((current) => ({
       ...current,
       [language]: sampleInput !== undefined ? sampleInput : config.stdin || "",
@@ -665,6 +850,17 @@ function CodeCompiler({
     setPreviewHtml("");
     setOutput(`Reset ${config.label} starter code.`);
   };
+
+  if (problemId && !contestAttemptId) {
+    return <WorkspaceEditor
+      {...{ language, config, code, stdin, samples, results, output, previewHtml, saveStatus,
+        isRunning, isSubmitting, changeLanguage, updateCode, updateStdin, resetCode,
+        runCode, stopRun, submitSolution, editorTheme, extensions }}
+      onOpenHint={guidance ? onOpenHint : undefined}
+      languages={assessment ? Object.fromEntries([...serverLanguages].map(key => [key, languageConfigs[key]])) : languageConfigs} verification={verificationState}
+      supported={serverLanguages.has(language)} testCount={hiddenTestCaseCount}
+    />;
+  }
 
   return (
     <main className={`quiz-shell compiler-shell ${theme}-theme`}>
@@ -691,11 +887,12 @@ function CodeCompiler({
           <div>
             <p className="eyebrow">{config.eyebrow}</p>
             <h1>Code Compiler</h1>
+            {saveStatus}
           </div>
           <div className="compiler-actions">
             <label className="compiler-select">
               Language
-              <select onChange={changeLanguage} value={language}>
+              <select disabled={isSubmitting} onChange={changeLanguage} value={language}>
                 {Object.entries(languageConfigs).map(([key, item]) => (
                   <option key={key} value={key}>
                     {item.label}
@@ -712,8 +909,8 @@ function CodeCompiler({
             </button>
             <button
               className="primary-action"
-              disabled={isRunning}
-              onClick={runCode}
+              disabled={isRunning || isSubmitting}
+              onClick={() => runCode()}
               type="button"
             >
               {isRunning ? "Running..." : "Run Code"}
@@ -721,7 +918,7 @@ function CodeCompiler({
             <button
               className="primary-action"
               disabled={
-                !verificationState.canSubmit || isSubmitting || !problemId
+                !verificationState.canSubmit || isRunning || isSubmitting || !problemId
               }
               onClick={submitSolution}
               type="button"
@@ -735,7 +932,7 @@ function CodeCompiler({
           <label className="compiler-input">
             Input
             <textarea
-              onChange={updateStdin}
+              onChange={event => updateStdin(event.target.value)}
               placeholder="Program input / stdin"
               rows={3}
               value={stdin}
@@ -795,11 +992,12 @@ function CodeCompiler({
               <span>{config.label}</span>
             </div>
             <CodeMirror
+              readOnly={isSubmitting}
               basicSetup={{ lineNumbers: true, foldGutter: true }}
               className="compiler-editor"
               extensions={extensions}
               height="420px"
-              onChange={updateCode}
+              onChange={value => updateCode(value)}
               theme={editorTheme}
               value={code}
             />
@@ -811,13 +1009,13 @@ function CodeCompiler({
                 {previewLanguages.has(language) ? "Preview" : "Output"}
               </strong>
               <span>
-                {previewLanguages.has(language) ? "Browser" : "Console"}
+                {previewLanguages.has(language) ? "HTML/CSS only" : "Console"}
               </span>
             </div>
             {previewHtml ? (
               <iframe
                 className="compiler-preview"
-                sandbox="allow-scripts"
+                sandbox="" referrerPolicy="no-referrer"
                 srcDoc={previewHtml}
                 title="Code output preview"
               />

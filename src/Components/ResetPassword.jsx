@@ -1,4 +1,6 @@
 /* eslint-disable react/prop-types */
+import { useEffect, useState } from "react";
+
 function ResetPassword({
   form,
   message,
@@ -8,8 +10,20 @@ function ResetPassword({
   onSendOtp,
   onSubmit,
   resetStep,
+  resendAt,
 }) {
   const isOtpStep = resetStep === "otp";
+  const [now, setNow] = useState(Date.now);
+  const wait = Math.max(0, Math.ceil((resendAt - now) / 1000));
+  useEffect(() => {
+    setNow(Date.now());
+    if (!resendAt || resendAt <= Date.now()) return;
+    const timer = window.setInterval(() => {
+      setNow(Date.now());
+      if (Date.now() >= resendAt) window.clearInterval(timer);
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [resendAt]);
 
   return (
     <main className="quiz-shell auth-shell">
@@ -19,7 +33,7 @@ function ResetPassword({
           <h1>Reset Password</h1>
           <p className="hero-text">
             {isOtpStep
-              ? "Enter the OTP sent to your email, then choose your new password."
+              ? "Enter your latest six-digit code and choose a new password. Codes expire after 10 minutes or five attempts."
               : "Enter your registered email and receive an OTP to reset your quiz account password."}
           </p>
         </div>
@@ -47,6 +61,8 @@ function ResetPassword({
                   disabled={isLoading}
                   inputMode="numeric"
                   maxLength="6"
+                  pattern="[0-9]{6}"
+                  required
                   name="otp"
                   onChange={onChange}
                   placeholder="Enter 6 digit OTP"
@@ -96,11 +112,11 @@ function ResetPassword({
           {isOtpStep && (
             <button
               className="text-action"
-              disabled={isLoading}
+              disabled={isLoading || wait > 0}
               onClick={onSendOtp}
               type="button"
             >
-              Send new OTP
+              {wait ? "Resend in " + wait + "s" : "Send new OTP"}
             </button>
           )}
 

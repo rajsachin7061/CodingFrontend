@@ -246,7 +246,7 @@
   width: 90px;
   height: 90px;
   border-radius: 50%;
-  background: conic-gradient(#4f46e5 0deg 260deg, #e2e8f0 260deg 360deg);
+  background: conic-gradient(#4f46e5 var(--progress, 0%), #e2e8f0 0);
   box-shadow: inset 0 0 0 1px rgba(79, 70, 229, 0.08);
   animation: rotateGlow 7s linear infinite;
 }
@@ -769,4 +769,36 @@
   .learning-question b {
     grid-column: 2;
   }
+}
+
+.roadmap-guide {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 18px 22px;
+  margin: 0 0 20px;
+  border: 1px solid #c7d2fe;
+  border-radius: 18px;
+  background: linear-gradient(110deg, #eef2ff, #f5f3ff);
+  overflow-wrap: anywhere;
+}
+.roadmap-guide > div { flex: 1 1 280px; min-width: 0; }
+.roadmap-guide span, .roadmap-level {
+  color: #4338ca;
+  font-size: .76rem;
+  font-weight: 750;
+  letter-spacing: .075em;
+  text-transform: uppercase;
+}
+.roadmap-guide h3 { margin: 4px 0; font-size: 1.15rem; color: #1e293b; }
+.roadmap-guide p, .topic-before { margin: 4px 0 0; color: #475569; font-size: .9rem; }
+.learning-module-card__header .topic-before { margin-top: 6px; color: #475569; }
+.learning-module-card__header > div { min-width: 0; overflow-wrap: anywhere; }
+.learning-module-chip--empty { color: #475569; background: #f1f5f9; }
+.learning-module-detail-card__description p { margin: 4px 0; }
+@media (max-width: 560px) {
+  .roadmap-guide .learning-primary-button { width: 100%; }
+  .learning-section-heading { flex-wrap: wrap; }
 }

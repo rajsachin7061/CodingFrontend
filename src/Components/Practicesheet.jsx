@@ -168,7 +168,7 @@ const Practice = () => {
                 {/* Button */}
                 <div className="relative mt-5">
                   <div className="flex w-full items-center justify-center rounded-xl bg-blue-600 px-4 py-3 text-sm font-bold text-white shadow-md shadow-blue-100 transition-all duration-300 group-hover:bg-blue-700 group-hover:shadow-lg">
-                    <a href="/practice/java">open</a>
+                    <span>Open</span>
                     <span className="ml-2 transition-transform duration-300 group-hover:translate-x-1">
                       →
                     </span>

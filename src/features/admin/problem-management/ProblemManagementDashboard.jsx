@@ -1,3 +1,4 @@
+import { AssessmentFields, AssessmentReport, defaults } from "./AssessmentFields";
 /* eslint-disable react/prop-types */
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -5,6 +6,7 @@ import {
   modulesApi,
   problemSheetApi,
   practiceQuestionsApi,
+  practiceQuestionDataApi,
   problemsApi,
 } from "../api/adminApi";
 import ConfirmDialog from "../components/ConfirmDialog";
@@ -57,6 +59,8 @@ export default function ProblemManagementDashboard() {
   const [selectedModuleId, setSelectedModuleId] = useState("");
   const [moduleModal, setModuleModal] = useState({ open: false, module: null });
   const [moduleDraft, setModuleDraft] = useState({
+    level: "",
+    objective: "",
     title: "",
     description: "",
   });
@@ -213,12 +217,27 @@ export default function ProblemManagementDashboard() {
     loadProblemSheet();
   }, []);
 
+  const editModuleQuestion = question => runMutation(async () => {
+    const practice = question.questionType === "practice";
+    const api = practice ? practiceQuestionDataApi : problemsApi;
+    const problem = await api.get(practice ? question.questionId : question.problemId);
+    if (!problem.id || !Array.isArray(problem.hiddenTestCases)) {
+      throw new Error("Could not load the complete exercise for editing.");
+    }
+    setProblemModal({ open: true, problem, practice, linkId: question.id });
+  });
+
   const saveProblem = async (payload, { addToModule = false } = {}) => {
     await runMutation(async () => {
+      const api = problemModal.practice ? practiceQuestionDataApi : problemsApi;
       const saved = problemModal.problem
-        ? await problemsApi.update(problemModal.problem.id, payload)
+        ? await api.update(problemModal.problem.id, payload)
         : await problemsApi.create(payload);
-      const problem = saved.problem || saved;
+      const problem = saved.practiceQuestion || saved.problem || saved;
+      if (problemModal.linkId) {
+        setPracticeQuestions(rows => rows.map(row => row.id === problemModal.linkId
+          ? { ...row, question: problem } : row));
+      }
 
       if (addToModule && selectedModuleId && problem?.id) {
         await practiceQuestionsApi.add(selectedModuleId, {
@@ -244,9 +263,14 @@ export default function ProblemManagementDashboard() {
   };
 
   const openModuleModal = (module = null) => {
+    setMessage("");
     setModuleModal({ open: true, module });
     setModuleDraft({
+      moduleType: module?.moduleType || "practice",
+      assessment: module?.assessment || defaults,
       title: module?.title || "",
+      level: module?.level || "",
+      objective: module?.objective || "",
       description: module?.description || "",
     });
   };
@@ -254,7 +278,11 @@ export default function ProblemManagementDashboard() {
   const saveModule = async (event) => {
     event.preventDefault();
     const payload = {
+      ...(moduleDraft.moduleType === "final_assessment" ?
+        { moduleType: moduleDraft.moduleType, assessment: moduleDraft.assessment } : {}),
       title: moduleDraft.title.trim(),
+      level: moduleDraft.level,
+      objective: moduleDraft.objective.trim(),
       description: moduleDraft.description.trim(),
     };
 
@@ -483,9 +511,7 @@ export default function ProblemManagementDashboard() {
               onCreateProblem={() => setModuleCreateProblemModal(true)}
               onDeleteModule={setModuleDeleteTarget}
               onEditModule={openModuleModal}
-              onEditProblem={(problem) =>
-                setProblemModal({ open: true, problem })
-              }
+              onEditProblem={editModuleQuestion}
               onRemoveQuestion={setQuestionDeleteTarget}
               onReorderModules={reorderModules}
               onReorderQuestions={reorderPracticeQuestions}
@@ -537,10 +563,17 @@ export default function ProblemManagementDashboard() {
         open={moduleModal.open}
         title={moduleModal.module ? "Edit Module" : "Create Module"}
       >
-        <form className="grid gap-4" onSubmit={saveModule}>
+        <form className="grid min-w-0 gap-4" onSubmit={saveModule}>
+          <label>Module type
+            <select className={inputClass} disabled={!!moduleModal.module} value={moduleDraft.moduleType}
+              onChange={e => setModuleDraft({ ...moduleDraft, moduleType: e.target.value })}>
+              <option value="practice">Practice</option>
+              <option value="final_assessment">Final Assessment</option>
+            </select>
+          </label>
           <label className="grid gap-1.5 text-sm font-semibold text-slate-700">
             Module Title
-            <input
+            <input required maxLength={moduleDraft.moduleType === "final_assessment" ? 180 : undefined}
               className={inputClass}
               onChange={(event) =>
                 setModuleDraft((current) => ({
@@ -564,6 +597,27 @@ export default function ProblemManagementDashboard() {
               value={moduleDraft.description}
             />
           </label>
+          {moduleDraft.moduleType === "final_assessment" ?
+            <AssessmentFields value={moduleDraft.assessment} onChange={assessment => setModuleDraft({ ...moduleDraft, assessment })} /> : <>
+          <label className="grid gap-1.5 text-sm font-semibold text-slate-700">
+            Module level
+            <select className={inputClass} value={moduleDraft.level}
+              onChange={event => setModuleDraft({ ...moduleDraft, level: event.target.value })}>
+              <option value="">Use the hardest exercise</option>
+              <option>Beginner</option>
+              <option>Intermediate</option>
+              <option>Advanced</option>
+            </select>
+          </label>
+          <label className="grid gap-1.5 text-sm font-semibold text-slate-700">
+            Learning objective
+            <textarea className={inputClass} rows={3} maxLength={300}
+              placeholder="Use a loop to count matching values in an array."
+              value={moduleDraft.objective}
+              onChange={event => setModuleDraft({ ...moduleDraft, objective: event.target.value })} />
+          </label>
+          </>}
+          {message && <p role="alert" className="text-sm text-red-700">{message}</p>}
           <div className="flex justify-end gap-3">
             <button
               className="rounded-lg border border-slate-200 px-4 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50"
@@ -1113,7 +1167,7 @@ function PracticeSection({
                       {index + 1}. {module.title}
                     </div>
                     <div className="text-xs text-slate-500">
-                      {module.questionCount || 0} questions
+                      {module.assessment && "Final assessment / " + module.assessment.status + " / "}{module.questionCount || 0} questions
                     </div>
                   </button>
                   <div className="flex gap-2">
@@ -1143,6 +1197,7 @@ function PracticeSection({
         </section>
 
         <section className="rounded-lg border border-slate-200 bg-white p-4">
+          {selectedModule?.assessment ? <AssessmentReport key={selectedModule.id} id={selectedModule.id} /> : <>
           <div className="mb-4 flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
             <div>
               <h2 className="text-lg font-bold text-slate-950">
@@ -1190,6 +1245,7 @@ function PracticeSection({
           ) : (
             <EmptyCard text="No questions in this module yet." />
           )}
+          </>}
         </section>
       </div>
 
@@ -1249,7 +1305,7 @@ function PracticeQuestionRow({
         <button
           className="rounded-lg border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
           disabled={saving}
-          onClick={() => onEditProblem(problem)}
+          onClick={() => onEditProblem(question)}
           type="button"
         >
           Edit

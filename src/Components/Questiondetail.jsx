@@ -1,51 +1,33 @@
+import { problemHints } from "../hints";
+import WorkspaceSplit, { useDisplaySetting } from "./WorkspaceSplit";
+import "./WorkspaceEditor.css";
+import { notifyProgress } from "../progressSync";
+import SubmissionHistory from "./SubmissionHistory";
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
-import { useParams } from "react-router-dom";
+import { Link, useLocation, useParams } from "react-router-dom";
+import { pageRoutes } from "../pageRoutes";
 import { apiFetch } from "../api";
+import UpgradeModal from "../features/premium/UpgradeModal";
 import "./Questiondetail.css";
 
 const CodeCompiler = lazy(() => import("./CodeCompiler.jsx"));
 
-const tabs = ["Statement", "Submissions", "Solution", "Hints", "AI Help"];
-// const customActions = ["Visualize Code", "Run", "Submit", "Next"];
+const tabs = ["Statement", "Submissions", "Solution", "Hints", "AI Mentor"];
+const mentorModes = {
+  chat: { title: "Standard chat", prompt: "" },
+  review: { title: "Focused code review", prompt: "Review my code and prioritize the most important fixes.",
+    hint: "Share your code below for a review with specific findings, corrections and checks." },
+  optimize: { title: "Optimization coach", prompt: "Compare my approach with a more efficient alternative. What trade-offs should I consider?",
+    hint: "Describe your approach or attach your code to compare time, memory and trade-offs." },
+  interview: { title: "Mock interview", prompt: "Interview me on this exercise, one question at a time.",
+    hint: "Answer each question in chat for feedback and a follow-up. Clear chat to restart." },
+};
 const starterLanguages = [
   ["java", "Java"],
   ["cpp", "C++"],
   ["python", "Python"],
   ["javascript", "JavaScript"],
 ];
-
-const formatDateTime = (value) => {
-  if (!value) return "Not recorded";
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return "Not recorded";
-  return date.toLocaleString(undefined, {
-    dateStyle: "medium",
-    timeStyle: "short",
-  });
-};
-
-const isAcceptedSubmission = (submission) =>
-  /accepted|success|passed/i.test(String(submission?.status || ""));
-
-const normalizeHints = (value) => {
-  if (Array.isArray(value)) {
-    return value
-      .map((hint) => {
-        if (typeof hint === "string") return hint.trim();
-        return String(hint?.text || hint?.content || hint?.hint || "").trim();
-      })
-      .filter(Boolean);
-  }
-
-  if (typeof value === "string" && value.trim()) {
-    return value
-      .split(/\n{2,}/)
-      .map((hint) => hint.trim())
-      .filter(Boolean);
-  }
-
-  return [];
-};
 
 const getSolutionEntries = (solution) => {
   if (!solution) return [];
@@ -272,34 +254,53 @@ const TabStateMessage = ({ type = "empty", children }) => (
   <div className={`tab-state-card ${type}`}>{children}</div>
 );
 
-const Questiondetail = ({
+function RoundTimer({ end }) {
+  const [seconds, setSeconds] = useState(() => Math.max(0, Math.ceil((end - Date.now()) / 1000)));
+  useEffect(() => {
+    if (end <= Date.now()) { setSeconds(0); return; }
+    const timer = setInterval(() => {
+      const left = Math.max(0, Math.ceil((end - Date.now()) / 1000));
+      setSeconds(left);
+      if (!left) clearInterval(timer);
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [end]);
+  return seconds ? <span className="round-clock" role="timer" aria-label="Interview time remaining">
+    {Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, "0")}
+  </span> : <span className="round-clock" role="status">Time up</span>;
+}
+
+function Questiondetail(props) {
+  const { id } = useParams();
+  const problemId = props.problemId || id;
+  const round = useLocation().state?.interview;
+  const timed = round && props.user?.id && round.account === props.user.id && round.id === problemId &&
+    [15, 30, 45, 60].includes(round.minutes) && Number.isSafeInteger(round.start) && round.start <= Date.now();
+  const end = timed ? round.start + round.minutes * 60000 : null;
+  // Discard chat, pending responses and sharing choices on account or exercise changes.
+  return <ProblemWorkspace key={JSON.stringify([props.user?.id, props.questionSource, problemId, end])}
+    {...props} problemId={problemId} roundEnd={end} />;
+}
+
+const ProblemWorkspace = ({
+  roundEnd,
   theme,
   user,
-  problemId: providedProblemId,
+  problemId,
   questionSource = "problem",
 }) => {
-  const { id } = useParams();
-  const problemId = providedProblemId || id;
   const [problem, setProblem] = useState(null);
   const [status, setStatus] = useState("loading");
   const [message, setMessage] = useState("");
+  const [lockedModule, setLockedModule] = useState("");
   const [reloadAttempt, setReloadAttempt] = useState(0);
   const [activeTab, setActiveTab] = useState("Statement");
-  const [isCustomInputOpen, setIsCustomInputOpen] = useState(false);
-  const [verificationState, setVerificationState] = useState({
-    status: "idle",
-    passed: 0,
-    total: 0,
-    message: "",
-    canSubmit: false,
-  });
-  const [submissionsState, setSubmissionsState] = useState({
-    status: "idle",
-    items: [],
-    message: "",
-  });
+  const [focusMode, setFocusMode] = useState(false);
+  const [split, setSplit] = useDisplaySetting("statement", 43, 30, 60);
+  const restoreRef = useRef(null);
   const [submissionsRefreshKey, setSubmissionsRefreshKey] = useState(0);
-  const [unlockedHints, setUnlockedHints] = useState(1);
+  const [unlockedHints, setUnlockedHints] = useState(0);
+  const [guidance, setGuidance] = useState("");
   const [solutionUnlockState, setSolutionUnlockState] = useState({
     key: "",
     status: "idle",
@@ -309,6 +310,43 @@ const Questiondetail = ({
   const [aiMessages, setAiMessages] = useState([]);
   const [aiInput, setAiInput] = useState("");
   const [aiState, setAiState] = useState({ status: "idle", message: "" });
+  const [mentorPlan, setMentorPlan] = useState(null);
+  const [mode, setMode] = useState("chat");
+  const [planCheck, setPlanCheck] = useState(0);
+  const prepareInterview = useRef(Boolean(roundEnd));
+  useEffect(() => {
+    if (activeTab !== "AI Mentor" || aiState.status === "loading") return;
+    const controller = new AbortController();
+    let timer;
+    async function checkPlan() {
+      try {
+        const response = await apiFetch("/api/ai/mentor-access", { cache: "no-store", signal: controller.signal });
+        if (!response.ok) throw new Error();
+        const plan = await response.json();
+        if (controller.signal.aborted) return;
+        setMentorPlan(Number.isInteger(plan.limit) ? plan : null);
+        if (!plan.premium) setMode("chat");
+        if (prepareInterview.current && plan.premium) {
+          prepareInterview.current = false;
+          setMode("interview");
+          setAiInput(current => current || mentorModes.interview.prompt);
+        }
+        const delay = Number.isFinite(plan.recheckAfterMs) ? Math.min(60000, plan.recheckAfterMs + 250) : 60000;
+        timer = setTimeout(() => setPlanCheck(n => n + 1), delay);
+      } catch {
+        if (!controller.signal.aborted) {
+          setMentorPlan(null);
+          setMode("chat");
+        }
+      }
+    }
+    checkPlan();
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [activeTab, aiState.status, planCheck, user?.id]);
+  const mentorRef = useRef(null);
+  const [mentorLanguage, setMentorLanguage] = useState("");
+  const [attachCode, setAttachCode] = useState(false);
+  useEffect(() => { setAttachCode(false); }, [mentorLanguage]);
   const aiMessagesEndRef = useRef(null);
 
   const focusTabByIndex = (index) => {
@@ -349,32 +387,6 @@ const Questiondetail = ({
     window.history.back();
   };
 
-  const openCustomInput = (action) => {
-    if (action === "Next") return;
-
-    if (action === "Submit") {
-      setMessage(
-        verificationState.canSubmit
-          ? "Solution is ready to submit."
-          : "You must pass all verification test cases before submitting.",
-      );
-      return;
-    }
-
-    if (action === "Run") {
-      setMessage(
-        "Use the Run Code button in the editor to verify your solution.",
-      );
-      return;
-    }
-
-    setIsCustomInputOpen(true);
-  };
-
-  const closeCustomInput = () => {
-    setIsCustomInputOpen(false);
-  };
-
   useEffect(() => {
     let isCancelled = false;
 
@@ -398,6 +410,9 @@ const Questiondetail = ({
         const payload = await response.json().catch(() => ({}));
 
         if (!response.ok) {
+          if (payload.code === "PREMIUM_REQUIRED") {
+            setLockedModule(payload.module || "Premium");
+          }
           throw new Error(payload.message || "Could not load this problem.");
         }
         if (!payload || typeof payload !== "object" || !payload.id) {
@@ -406,6 +421,7 @@ const Questiondetail = ({
 
         if (!isCancelled) {
           setProblem(payload);
+          setLockedModule("");
           setStatus("ready");
         }
       } catch (error) {
@@ -425,17 +441,13 @@ const Questiondetail = ({
   }, [problemId, questionSource, reloadAttempt]);
 
   useEffect(() => {
-    if (!isCustomInputOpen) return undefined;
-
-    const closeOnEscape = (event) => {
-      if (event.key === "Escape") closeCustomInput();
+    if (!focusMode) return;
+    const exit = event => {
+      if (event.key === "Escape" && !event.defaultPrevented) setFocusMode(false);
     };
-
-    window.addEventListener("keydown", closeOnEscape);
-    return () => {
-      window.removeEventListener("keydown", closeOnEscape);
-    };
-  }, [isCustomInputOpen]);
+    window.addEventListener("keydown", exit);
+    return () => window.removeEventListener("keydown", exit);
+  }, [focusMode]);
 
   useEffect(() => {
     const solutionEntries = getSolutionEntries(problem?.solution);
@@ -449,74 +461,21 @@ const Questiondetail = ({
       "";
 
     setSelectedSolutionKey(preferredKey);
-    setUnlockedHints(1);
+    setUnlockedHints(0);
+    setGuidance("");
   }, [problem]);
 
   useEffect(() => {
-    if (activeTab !== "Submissions") return undefined;
-
-    if (!problemId || !user?.email) {
-      setSubmissionsState({
-        status: "empty",
-        items: [],
-        message: "No submissions yet.",
-      });
-      return undefined;
-    }
-
-    let isCancelled = false;
-
-    const loadSubmissions = async () => {
-      setSubmissionsState({ status: "loading", items: [], message: "" });
-
-      try {
-        const response = await apiFetch(
-          `/api/problems/${problemId}/submissions?userEmail=${encodeURIComponent(
-            user.email,
-          )}`,
-        );
-        const payload = await response.json().catch(() => ({}));
-
-        if (!response.ok) {
-          throw new Error(payload.message || "Could not load submissions.");
-        }
-
-        if (!isCancelled) {
-          const items = Array.isArray(payload.items) ? payload.items : [];
-          setSubmissionsState({
-            status: items.length ? "ready" : "empty",
-            items,
-            message: items.length ? "" : "No submissions yet.",
-          });
-        }
-      } catch (error) {
-        if (!isCancelled) {
-          setSubmissionsState({
-            status: "error",
-            items: [],
-            message: error?.message || "Could not load submissions.",
-          });
-        }
-      }
-    };
-
-    loadSubmissions();
-
-    return () => {
-      isCancelled = true;
-    };
-  }, [activeTab, problemId, submissionsRefreshKey, user?.email]);
-
-  useEffect(() => {
-    if (activeTab === "AI Help") {
-      aiMessagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+    if (activeTab === "AI Mentor") {
+      const list = aiMessagesEndRef.current;
+      if (list) list.scrollTop = list.scrollHeight;
     }
   }, [activeTab, aiMessages, aiState.status]);
 
   const starterEntries = starterLanguages.filter(
     ([key]) => problem?.starterCode?.[key],
   );
-  const solutionUnlockKey = `${questionSource}:${problemId}`;
+  const solutionUnlockKey = `${user?.id || user?.email}:${questionSource}:${problemId}`;
   const isUnlockingSolution =
     solutionUnlockState.key === solutionUnlockKey &&
     solutionUnlockState.status === "loading";
@@ -545,8 +504,6 @@ const Questiondetail = ({
       : Number.isFinite(profileAvailableCredits)
         ? Math.max(0, profileAvailableCredits)
         : Math.max(0, earnedCredits - usedCredits);
-  const hints = normalizeHints(problem?.hints);
-  const visibleHints = hints.slice(0, Math.max(1, unlockedHints));
   const hiddenTestCaseCount =
     typeof problem?.hiddenTestCaseCount === "number"
       ? problem.hiddenTestCaseCount
@@ -560,7 +517,20 @@ const Questiondetail = ({
     const prompt = aiInput.trim();
     if (!prompt || aiState.status === "loading") return;
 
-    const nextMessages = [...aiMessages, { role: "user", content: prompt }];
+    const editor = mentorRef.current;
+    if (mode === "review" && !attachCode) {
+      setAiState({ status: "error", message: "Check the sharing box to include your editor code for this review." });
+      return;
+    }
+    if (attachCode && (!editor?.code.trim() || editor.code.length > 8000)) {
+      setAiState({ status: "error", message: "Attach non-empty code up to 8,000 characters, or uncheck sharing and paste a short excerpt." });
+      return;
+    }
+    const workspace = attachCode ? editor : { language: editor?.language };
+    const nextMessages = [...aiMessages, {
+      role: "user", content: prompt, attachment: attachCode ? mentorLanguage : "", mode,
+    }];
+    setAttachCode(false);
     setAiMessages(nextMessages);
     setAiInput("");
     setAiState({ status: "loading", message: "" });
@@ -573,38 +543,23 @@ const Questiondetail = ({
         body: JSON.stringify({
           problemId,
           questionSource,
-          prompt,
-          messages: nextMessages,
-          problemContext: problem
-            ? {
-                title: problem.title,
-                programmingLanguage: problem.programmingLanguage,
-                programmingLanguageKey: String(
-                  problem.programmingLanguage || "",
-                ).toLowerCase(),
-                difficulty: problem.difficulty,
-                description: problem.description,
-                inputFormat: problem.inputFormat,
-                outputFormat: problem.outputFormat,
-                constraints: problem.constraints,
-                tags: problem.tags || [],
-                starterCode: problem.starterCode || {},
-                sampleTestCases: problem.sampleTestCases || [],
-              }
-            : null,
+          mode,
+          workspace,
+          messages: nextMessages.slice(-11).map(({ role, content }) => ({ role, content })),
         }),
       });
       const payload = await response.json().catch(() => ({}));
 
       if (!response.ok) {
-        throw new Error(payload.message || "AI Help is currently unavailable.");
+        if (payload.code === "MENTOR_PREMIUM_REQUIRED") setMode("chat");
+        throw new Error(payload.message || "AI Mentor is currently unavailable.");
       }
 
       const aiContent = String(
         payload.message || payload.response || payload.answer || "",
       ).trim();
 
-      if (!aiContent) throw new Error("AI Help is currently unavailable.");
+      if (!aiContent) throw new Error("AI Mentor is currently unavailable.");
 
       setAiMessages((current) => [
         ...current,
@@ -612,9 +567,11 @@ const Questiondetail = ({
       ]);
       setAiState({ status: "idle", message: "" });
     } catch (error) {
+      setAiMessages(aiMessages);
+      setAiInput(prompt);
       setAiState({
         status: "error",
-        message: error?.message || "AI Help is currently unavailable.",
+        message: error?.message || "Mentor unavailable. Try again shortly.",
       });
     }
   };
@@ -637,8 +594,6 @@ const Questiondetail = ({
           : `/api/problems/${encodeURIComponent(problemId)}/unlock-solution`;
       const response = await apiFetch(endpoint, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ userEmail: user.email }),
       });
       const payload = await response.json().catch(() => ({}));
 
@@ -779,73 +734,11 @@ const Questiondetail = ({
   );
 
   const renderSubmissionsPanel = () => {
-    if (submissionsState.status === "loading") {
-      return <TabStateMessage>Loading submissions...</TabStateMessage>;
-    }
-
-    if (submissionsState.status === "error") {
-      return (
-        <TabStateMessage type="error">
-          Could not load submissions.
-        </TabStateMessage>
-      );
-    }
-
-    if (submissionsState.status === "empty") {
-      return <TabStateMessage>No submissions yet.</TabStateMessage>;
-    }
-
-    return (
-      <section className="tab-content-section">
-        <div className="tab-section-heading">
-          <h2>SUBMISSIONS</h2>
-          <p>Your latest attempts for this problem.</p>
-        </div>
-        <div className="submission-list">
-          {submissionsState.items.map((submission) => {
-            const accepted = isAcceptedSubmission(submission);
-
-            return (
-              <article
-                className={`submission-row ${accepted ? "accepted" : "failed"}`}
-                key={submission.id}
-              >
-                <div>
-                  <span className="submission-label">Verdict</span>
-                  <strong>{submission.status || "Unknown"}</strong>
-                </div>
-                <div>
-                  <span className="submission-label">Language</span>
-                  <strong>{submission.language || "Not recorded"}</strong>
-                </div>
-                <div>
-                  <span className="submission-label">Submitted</span>
-                  <strong>{formatDateTime(submission.createdAt)}</strong>
-                </div>
-                <div>
-                  <span className="submission-label">Runtime</span>
-                  <strong>{submission.runtime || "Not recorded"}</strong>
-                </div>
-                <div>
-                  <span className="submission-label">Memory</span>
-                  <strong>{submission.memory || "Not recorded"}</strong>
-                </div>
-                <div>
-                  <span className="submission-label">Score</span>
-                  <strong>
-                    {submission.score !== "" && submission.score != null
-                      ? submission.score
-                      : `${submission.passedCount || 0}/${
-                          submission.totalCount || 0
-                        }`}
-                  </strong>
-                </div>
-              </article>
-            );
-          })}
-        </div>
-      </section>
-    );
+    if (!user?.id) return <TabStateMessage>Sign in to view your submissions.</TabStateMessage>;
+    const bank = questionSource === "practice" ? "practice-question-data" : "problems";
+    return <SubmissionHistory key={user.id + ":" + submissionsRefreshKey}
+      account={user.id} endpoint={"/api/" + bank + "/" + encodeURIComponent(problemId) + "/submissions"}
+      restoreRef={restoreRef} />;
   };
 
   const renderSolutionPanel = () => {
@@ -942,43 +835,33 @@ const Questiondetail = ({
   };
 
   const renderHintsPanel = () => {
-    if (status === "loading") {
-      return <TabStateMessage>Loading hints...</TabStateMessage>;
-    }
-
-    if (!hints.length) {
-      return (
-        <TabStateMessage>
-          No hints are available for this problem.
-        </TabStateMessage>
-      );
-    }
-
+    const hints = problemHints(problem);
     return (
       <section className="tab-content-section">
         <div className="tab-section-heading">
-          <h2>HINTS</h2>
-          <p>Reveal one hint at a time when you need a nudge.</p>
+          <h2>Hints</h2>
+          <p>Reveal one step at a time. Hints do not use solution credits.</p>
         </div>
-        <div className="hint-list">
-          {visibleHints.map((hint, index) => (
-            <article className="hint-card" key={`${hint}-${index}`}>
-              <span>Hint {index + 1}</span>
-              <p>{hint}</p>
+        {guidance && <article className="hint-card hint-feedback" aria-live="polite">
+          <span>Try this after your last run</span>
+          <p>{guidance}</p>
+        </article>}
+        <div className="hint-list" aria-live="polite">
+          {hints.slice(0, unlockedHints).map(({ label, text }, index) => (
+            <article className="hint-card" key={label}>
+              <span>{index + 1} / {hints.length} &middot; {label}</span>
+              <p>{text}</p>
             </article>
           ))}
         </div>
-        {unlockedHints < hints.length && (
-          <button
-            className="ghost-button hint-next-button"
-            onClick={() =>
-              setUnlockedHints((current) => Math.min(current + 1, hints.length))
-            }
-            type="button"
-          >
-            Show Hint {unlockedHints + 1}
-          </button>
-        )}
+        <div className="hint-controls">
+          {unlockedHints < hints.length && <button className="next-button" type="button"
+            onClick={() => setUnlockedHints(n => Math.min(n + 1, hints.length))}>
+            Show hint {unlockedHints + 1}
+          </button>}
+          {unlockedHints > 0 && <button className="ghost-button" type="button"
+            onClick={() => setUnlockedHints(0)}>Hide hints</button>}
+        </div>
       </section>
     );
   };
@@ -986,37 +869,62 @@ const Questiondetail = ({
   const renderAiPanel = () => (
     <section className="tab-content-section ai-help-panel">
       <div className="tab-section-heading">
-        <h2>AI HELP</h2>
-        <p>Ask about the current problem, your approach, or an error.</p>
+        <h2>AI Coding Mentor</h2>
+        <p>Get guidance for this exercise. Check suggestions by running your code.</p>
+        {aiMessages.length > 0 && <button type="button" className="mentor-clear"
+          disabled={aiState.status === "loading"}
+          onClick={() => {
+            setAiMessages([]);
+            setAiInput("");
+            setMode("chat");
+            setAttachCode(false);
+            setAiState({ status: "idle", message: "" });
+          }}>Clear chat</button>}
       </div>
 
-      {status === "loading" && (
-        <TabStateMessage>Preparing AI Help...</TabStateMessage>
-      )}
-
+      {mentorPlan && <div className="mentor-plan">
+        <div>
+          <strong>{mentorPlan.premium ? "Premium mentor" : "Standard mentor"}</strong>
+          <small>{mentorPlan.remaining} of {mentorPlan.limit} replies left · Rolling 24 hours</small>
+        </div>
+        {mentorPlan.premium ? <>
+          <label>Coaching mode
+            <select value={mode} disabled={aiState.status === "loading"} onChange={event => {
+              const next = event.target.value;
+              if (!aiInput.trim() || aiInput === mentorModes[mode].prompt) setAiInput(mentorModes[next].prompt);
+              setMode(next);
+              setAttachCode(false);
+              setAiState({ status: "idle", message: "" });
+            }}>
+              {Object.entries(mentorModes).map(([key, item]) => <option key={key} value={key}>{item.title}</option>)}
+            </select>
+          </label>
+          {mentorModes[mode].hint && <small>{mentorModes[mode].hint}</small>}
+        </> : <small>Premium includes focused reviews, optimization coaching and mock interviews with {mentorPlan.premiumLimit} replies per 24 hours.{" "}
+          <Link to={pageRoutes.premium}>View plans</Link></small>}
+      </div>}
       {aiState.status === "error" && (
         <TabStateMessage type="error">
-          {aiState.message || "AI Help is currently unavailable."}
+          {aiState.message || "AI Mentor is currently unavailable."}{" "}
+          <button type="button" className="mentor-clear" onClick={() => setActiveTab("Hints")}>Use hints</button>
         </TabStateMessage>
       )}
 
-      <div className="ai-message-list" aria-live="polite">
-        {!aiMessages.length && (
+      <div className="ai-message-list" aria-live="polite" ref={aiMessagesEndRef} hidden={!aiMessages.length && mode !== "chat"}>
+        {!aiMessages.length && mode === "chat" && (
           <div className="ai-empty-state">
-            <strong>Ask for guidance without revealing the full answer.</strong>
+            <strong>What would you like to work on?</strong>
             <div className="ai-prompt-grid">
               {[
-                "Explain this problem.",
-                "Give me a hint.",
-                "What concept should I use?",
-                "Give me a small example.",
-              ].map((prompt) => (
-                <button
-                  key={prompt}
-                  onClick={() => setAiInput(prompt)}
-                  type="button"
-                >
-                  {prompt}
+                ["Find an approach", "Help me choose an approach. Ask me one guiding question before giving a hint."],
+                ["Trace a sample", "Walk me through the first sample and explain why it gives that output."],
+                ["Debug my code", "Trace my code and help me isolate the first mistake. What should I test next?"],
+                ["Review my code", "Review my code for correctness and readability. Suggest one change and explain why."],
+                ["Analyze complexity", "Explain the time and space complexity of my approach and where the bottleneck is."],
+                ["Check edge cases", "Which boundary cases should I try, and what would each one check?"],
+              ].map(([title, prompt]) => (
+                <button key={title} onClick={() => setAiInput(prompt)} type="button">
+                  {title}
                 </button>
               ))}
             </div>
@@ -1028,7 +936,8 @@ const Questiondetail = ({
             className={`ai-message ${chatMessage.role}`}
             key={`${chatMessage.role}-${index}`}
           >
-            <span>{chatMessage.role === "user" ? "You" : "AI"}</span>
+            <span>{chatMessage.role === "user" ? "You" : "Mentor"}{chatMessage.attachment && " + " + chatMessage.attachment + " code"}
+              {chatMessage.mode && chatMessage.mode !== "chat" && " · " + mentorModes[chatMessage.mode].title}</span>
             {chatMessage.role === "assistant" ? (
               <div className="ai-markdown">
                 {renderAssistantMarkdown(chatMessage.content)}
@@ -1041,16 +950,24 @@ const Questiondetail = ({
 
         {aiState.status === "loading" && (
           <article className="ai-message assistant">
-            <span>AI</span>
-            <p>Analyzing..</p>
+            <span>Mentor</span>
+            <p>Reviewing your question...</p>
           </article>
         )}
-        <div ref={aiMessagesEndRef} />
+
       </div>
 
+      <div className="mentor-sharing">
+        <label>
+          <input type="checkbox" checked={attachCode} disabled={!mentorLanguage || aiState.status === "loading"}
+            onChange={event => setAttachCode(event.target.checked)} />
+          Include my {mentorLanguage} code and latest run summary for this message
+        </label>
+        <small>Gemini receives the exercise, language and recent chat. Sharing adds up to 8,000 code characters and may include public sample output. Remove secrets first.</small>
+      </div>
       <form className="ai-input-form" onSubmit={sendAiMessage}>
         <textarea
-          aria-label="Ask AI Help"
+          aria-label="Ask AI Mentor" maxLength={2000} disabled={aiState.status === "loading"}
           onChange={(event) => setAiInput(event.target.value)}
           placeholder="Ask about this problem..."
           rows={3}
@@ -1082,7 +999,7 @@ const Questiondetail = ({
               ? "Could not load the solution."
               : activeTab === "Hints"
                 ? "Could not load hints."
-                : "AI Help is currently unavailable.";
+                : "AI Mentor is currently unavailable.";
 
       return (
         <div className="problem-detail-state error" role="alert">
@@ -1105,12 +1022,12 @@ const Questiondetail = ({
     if (activeTab === "Submissions") return renderSubmissionsPanel();
     if (activeTab === "Solution") return renderSolutionPanel();
     if (activeTab === "Hints") return renderHintsPanel();
-    if (activeTab === "AI Help") return renderAiPanel();
+    if (activeTab === "AI Mentor") return renderAiPanel();
     return renderStatementPanel();
   };
 
   return (
-    <main className="problem-workspace">
+    <main className={"problem-workspace ws-page" + (focusMode ? " ws-focus" : "")}>
       <header className="problem-header">
         <div className="problem-header-left">
           <button
@@ -1119,32 +1036,21 @@ const Questiondetail = ({
             type="button"
           >
             <span aria-hidden="true">&lt;</span>
-            Back
+            {roundEnd ? "End round" : "Back"}
           </button>
-          {problem?.difficulty && (
+          {roundEnd ? <RoundTimer end={roundEnd} /> : problem?.difficulty && (
             <span className="header-pill medium">{problem.difficulty}</span>
           )}
         </div>
 
-        <div className="problem-header-actions" aria-label="Problem actions">
-          <button
-            className="icon-button"
-            type="button"
-            aria-label="Bookmark problem"
-          >
-            *
-          </button>
-          <span className="timer-pill">Timer</span>
-          <button className="ghost-button" type="button">
-            Previous
-          </button>
-          <button className="next-button" type="button">
-            Next
-          </button>
-        </div>
+        <strong className="ws-title">{problem?.title}</strong>
+        <button className="ghost-button" type="button" aria-pressed={focusMode}
+          onClick={() => setFocusMode(value => !value)}>
+          {focusMode ? "Show problem" : "Focus editor"}
+        </button>
       </header>
 
-      <section className="problem-layout">
+      <section className="problem-layout" style={{ "--statement": split + "%" }}>
         <article className="problem-panel problem-statement-panel">
           <nav
             className="problem-tabs"
@@ -1188,6 +1094,7 @@ const Questiondetail = ({
           </div>
         </article>
 
+        <WorkspaceSplit label="Problem width" value={split} change={setSplit} min={30} max={60} reset={43} />
         <aside
           className="problem-panel compiler-detail-panel"
           aria-label="Code editor"
@@ -1197,78 +1104,47 @@ const Questiondetail = ({
               <div className="compiler-loading">Loading compiler...</div>
             }
           >
-            <CodeCompiler
+            {status === "ready" && problem ? <CodeCompiler
+              workspace={questionSource + "/" + problem.id}
               onLogout={() => {}}
               onToggleTheme={() => {}}
               theme={theme || "light"}
               user={user}
               preferredLanguage={problem?.programmingLanguage}
               problemId={problemId}
+              questionSource={questionSource}
               starterCode={problem?.starterCode}
               sampleInput={getFirstSampleInput(problem)}
               hiddenTestCaseCount={hiddenTestCaseCount}
-              onVerificationStateChange={setVerificationState}
-              onSolutionSubmitted={() =>
-                setSubmissionsRefreshKey((current) => current + 1)
-              }
-            />
+              samples={problem.sampleTestCases}
+              restoreRef={restoreRef}
+              mentorRef={mentorRef}
+              onMentorLanguage={setMentorLanguage}
+              onHintChange={setGuidance}
+              onOpenHint={() => {
+                setFocusMode(false);
+                focusTabByIndex(tabs.indexOf("Hints"));
+                window.requestAnimationFrame(() => {
+                  document.getElementById("problem-tab-hints-panel")?.scrollTo(0, 0);
+                  document.getElementById("problem-tab-hints")?.scrollIntoView({ block: "center" });
+                });
+              }}
+              onSolutionSubmitted={() => {
+                notifyProgress();
+                setSubmissionsRefreshKey(current => current + 1);
+              }}
+            /> : <div className="compiler-loading">{status === "loading" ? "Loading editor..." : "Editor unavailable."}</div>}
           </Suspense>
 
-          {/* <div className="custom-trigger-actions" aria-label="Code actions">
-            {customActions.map((action) => (
-              <button
-                className={`custom-action ${action.toLowerCase().replace(/\s+/g, "-")}`}
-                disabled={action === "Submit" && !verificationState.canSubmit}
-                key={action}
-                onClick={() => openCustomInput(action)}
-                type="button"
-              >
-                {action}
-              </button>
-            ))}
-          </div> */}
         </aside>
       </section>
 
-      {/* {isCustomInputOpen && ( */}
-        {/* // <div */}
-        {/* //   className="custom-input-overlay"
-        //   onClick={closeCustomInput}
-        //   role="presentation" */}
-        {/* // >
-        //   <section */}
-        {/* //     aria-label="Custom input"
-        //     aria-modal="true"
-        //     className="custom-input-panel"
-        //     onClick={(event) => event.stopPropagation()}
-        //     role="dialog" */}
-        {/* //   > */}
-        {/* //     <div className="custom-input-header">
-        //       <h2>Test against Custom Input</h2>
-        //       <button */}
-        {/* //         aria-label="Close custom input"
-        //         className="custom-close-button"
-        //         onClick={closeCustomInput}
-        //         type="button" */}
-        {/* //       >
-        //         x
-        //       </button> */}
-        {/* //     </div> */}
-        {/* //     <textarea aria-label="Custom input" rows={6} />
-        //     <div className="custom-input-actions">
-        //       {customActions.map((action) => ( */}
-        {/* //         <button */}
-        {/* //           className={`custom-action ${action.toLowerCase().replace(/\s+/g, "-")}`}
-        //           key={action}
-        //           type="button"
-        //         >
-        //           {action}
-        //         </button> */}
-        {/* //       ))} */}
-        {/* //     </div> */}
-        {/* //   </section> */}
-        {/* // </div> */}
-      {/* // )} */}
+      {lockedModule && (
+        <UpgradeModal
+          module={lockedModule}
+          onClose={() => setLockedModule("")}
+        />
+      )}
     </main>
   );
 };

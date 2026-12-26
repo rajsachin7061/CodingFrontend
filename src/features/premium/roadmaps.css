@@ -1,0 +1,73 @@
+.premium-path .library-progress { margin: 14px 0; }
+.premium-path .library-progress strong { color: var(--accent); }
+.path-layout {
+  display: grid;
+  grid-template-columns: minmax(220px, 30%) minmax(0, 1fr);
+  align-items: start;
+  gap: 20px;
+  margin-top: 20px;
+}
+.path-layout nav, .path-lesson {
+  border-radius: 18px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  overflow-wrap: anywhere;
+}
+.path-layout nav { padding: 7px; }
+.path-layout nav button {
+  background: transparent;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  border: 1px solid transparent;
+  color: inherit;
+  text-align: left;
+  width: 100%;
+  font-size: .94rem;
+  border-radius: 12px;
+  padding: 14px 10px;
+}
+.path-layout nav button:hover { border-color: var(--line); }
+.path-layout nav button[aria-current], .path-exercise:hover { background: var(--tint); color: var(--accent); }
+.path-layout nav button span {
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--line);
+  border-radius: 50%;
+  flex: 0 0 32px;
+  height: 32px;
+  font-weight: 700;
+}
+.path-layout nav button[aria-current] span { color: white; background: #5038c4; }
+.path-layout small { display: block; color: var(--muted); font-weight: 500; margin-top: 3px; }
+.path-lesson { display: grid; gap: 14px; padding: clamp(16px, 3vw, 30px); }
+.path-lesson h2 { font-size: 1.4rem; font-weight: 750; scroll-margin-top: 24px; }
+.path-lesson h3 { font-size: 1.1rem; font-weight: 700; }
+.path-lesson p { color: var(--muted); line-height: 1.7; }
+.path-lesson form { background: var(--paper); padding: 18px; border-radius: 14px; }
+.path-lesson fieldset { min-width: 0; margin-bottom: 12px; }
+.path-lesson legend { font-weight: 700; margin-bottom: 6px; }
+.path-lesson label { display: flex; align-items: baseline; gap: 10px; padding: 9px 0; cursor: pointer; }
+.path-lesson input { accent-color: var(--accent); }
+.path-lesson .library-action { justify-self: start; border: none; font-size: .94rem; }
+.path-lesson .library-action:disabled { opacity: .55; cursor: default; }
+.path-lesson form p { margin-bottom: 12px; }
+.premium-path .path-passed { color: var(--positive); font-weight: 700; }
+.path-passed a { text-decoration: underline; }
+.path-exercise {
+  display: flex;
+  gap: 10px;
+  justify-content: space-between;
+  align-items: center;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 14px;
+  color: inherit;
+}
+.path-exercise span { color: var(--accent); font-weight: 700; flex-shrink: 0; }
+@media (max-width: 720px) {
+  .path-layout { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+  .path-layout nav { display: flex; overflow-x: auto; }
+  .path-layout nav button { flex: 0 0 200px; padding: 8px; }
+}

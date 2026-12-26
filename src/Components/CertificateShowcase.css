@@ -1,0 +1,92 @@
+.certificate-showcase {
+  --award-link: #354db6;
+  --award-muted: #52627a;
+  --award-bg: #f7f9ff;
+  --award-border: #dbe3f1;
+  overflow-wrap: anywhere;
+  container-type: inline-size;
+}
+.dark-theme .certificate-showcase {
+  --award-link: #bdcaff;
+  --award-muted: #c1cde3;
+  --award-bg: #142139;
+  --award-border: #364965;
+}
+.showcase-heading, .showcase-heading a, .showcase-type, .showcase-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.showcase-heading { flex-wrap: wrap; justify-content: space-between; }
+.showcase-heading h2 { font-size: 1.05rem; font-weight: 750; }
+.certificate-showcase a, .certificate-showcase button {
+  color: var(--award-link);
+  font-weight: 650;
+  font-size: .88rem;
+  cursor: pointer;
+}
+.certificate-showcase a:hover { text-decoration: underline; }
+.certificate-showcase :is(a, button):focus-visible {
+  outline: 2px solid var(--award-link);
+  outline-offset: 3px;
+}
+.certificate-showcase p, .certificate-showcase small {
+  color: var(--award-muted);
+  font-size: .85rem;
+  margin-top: 6px;
+}
+.showcase-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
+  gap: 12px;
+  margin-top: 14px;
+}
+.showcase-card {
+  display: flex;
+  flex-direction: column;
+  padding: 16px;
+  border: 1px solid var(--award-border);
+  border-radius: 14px;
+  background: var(--award-bg);
+  min-width: 0;
+}
+.showcase-type {
+  font-size: .82rem;
+  font-weight: 650;
+  color: var(--award-muted);
+}
+.showcase-type svg {
+  flex: none;
+  width: 32px;
+  height: 32px;
+  padding: 6px;
+  background: #ffedbd;
+  color: #855100;
+  border-radius: 50%;
+}
+.showcase-card h3 { margin-top: 12px; font-size: 1.04rem; font-weight: 750; }
+.showcase-card p { margin-bottom: 14px; }
+.showcase-actions {
+  margin-top: auto;
+  border-top: 1px solid var(--award-border);
+  padding-top: 12px;
+  flex-wrap: wrap;
+}
+.showcase-actions a { margin-right: auto; }
+.showcase-actions button {
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--award-border);
+  border-radius: 10px;
+  width: 42px;
+  height: 42px;
+  font-size: 1.05rem;
+}
+.showcase-actions button:hover { border-color: currentColor; }
+.showcase-actions button:disabled { opacity: .6; cursor: wait; }
+.showcase-card input { width: 100%; min-width: 0; padding: 6px; font-size: .85rem; }
+@container (max-width: 270px) {
+  .showcase-card { padding: 12px; }
+  .showcase-actions { gap: 6px; }
+  .showcase-actions a { font-size: .8rem; }
+}

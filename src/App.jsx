@@ -1,3 +1,6 @@
+import AssessmentPage from "./Components/AssessmentPage";
+import DeveloperEditor from "./Components/DeveloperEditor";
+import { CertificatePage } from "./Components/AssessmentCertificates";
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import Courses from "./Components/Courses/Course.jsx";
 import AboutUs from "./Components/LandingPage/Aboutus.jsx";
@@ -19,7 +22,6 @@ import {
   useLocation,
   useNavigate,
 } from "react-router-dom";
-import { adminAccessUser } from "./Components/AdminAccess";
 import AdminLogin from "./Components/AdminLogin";
 import AdminPanel from "./Components/AdminPanel";
 import AuthPage from "./Components/AuthPage";
@@ -30,7 +32,6 @@ import {
   defaultQuizCategory,
   getQuizCategoryPath,
 } from "./Components/QuizCategories";
-import defaultQuestions from "./Components/Question.jsx";
 import ResetPassword from "./Components/ResetPassword";
 import UserDetail from "./Components/UserDetail";
 import {
@@ -45,14 +46,19 @@ import Questiondetail from "./Components/Questiondetail.jsx";
 import PracticeLearningPath from "./Components/PracticeLearningPath.jsx";
 import Problemsheet from "./Components/Problemsheet.jsx";
 import LoadingState from "./Components/LoadingState.jsx";
-import { apiFetch } from "./api";
+import { clearRecovery, prepareDraftLogout } from "./workspace";
+import { notifyProgress } from "./progressSync";
+import { apiFetch, readSession } from "./api";
+import PremiumPricing from "./features/premium/PremiumPricing.jsx";
+import PremiumLibrary from "./features/premium/PremiumLibrary.jsx";
+import { purchaseIntent } from "./features/premium/purchaseIntent";
 
 const CodeCompiler = lazy(() => import("./Components/CodeCompiler"));
 
-const USERS_KEY = "onlineQuizUsers";
-const SESSION_KEY = "onlineQuizCurrentUser";
-const QUESTIONS_KEY = "onlineQuizQuestions";
-const ADMIN_SESSION_KEY = "onlineQuizAdminSession";
+const legacyKeys = [
+  "onlineQuizUsers", "onlineQuizQuestions", "onlineQuizCurrentUser",
+  "onlineQuizAdminSession", "onlineQuizAuthToken", "onlineQuizAdminToken",
+];
 const THEME_KEY = "onlineQuizTheme";
 
 const makeUsername = (name = "", email = "") => {
@@ -133,60 +139,20 @@ const normalizeUser = (user) => ({
   },
 });
 
-const getStoredUsers = () => {
-  try {
-    return (JSON.parse(localStorage.getItem(USERS_KEY)) || []).map(
-      normalizeUser,
-    );
-  } catch {
-    return [];
-  }
-};
-
-const getStoredSession = () => {
-  try {
-    return JSON.parse(localStorage.getItem(SESSION_KEY));
-  } catch {
-    return null;
-  }
-};
-
-const getStoredQuestions = () => {
-  try {
-    const storedQuestions = JSON.parse(localStorage.getItem(QUESTIONS_KEY));
-    const questions = storedQuestions || defaultQuestions;
-
-    return questions.map((question) => ({
-      ...question,
-      category: question.category || defaultQuizCategory,
-      section: question.section || "both",
-    }));
-  } catch {
-    return defaultQuestions.map((question) => ({
-      ...question,
-      category: question.category || defaultQuizCategory,
-      section: question.section || "both",
-    }));
-  }
-};
-
-const getStoredAdminSession = () => {
-  try {
-    return Boolean(JSON.parse(localStorage.getItem(ADMIN_SESSION_KEY)));
-  } catch {
-    return false;
-  }
-};
-
 const getStoredTheme = () => localStorage.getItem(THEME_KEY) || "dark";
 
 function App() {
   const navigate = useNavigate();
   const location = useLocation();
-  const [currentUser, setCurrentUser] = useState(getStoredSession);
-  const [isAdminLoggedIn, setIsAdminLoggedIn] = useState(getStoredAdminSession);
-  const [users, setUsers] = useState(getStoredUsers);
-  const [questions, setQuestions] = useState(getStoredQuestions);
+  const premiumReturn = purchaseIntent(location.state);
+  const [currentUser, setCurrentUser] = useState(null);
+  const [isAdminLoggedIn, setIsAdminLoggedIn] = useState(false);
+  const [sessionReady, setSessionReady] = useState(false);
+  const [sessionError, setSessionError] = useState("");
+  const [sessionRetry, setSessionRetry] = useState(0);
+  const [signOutError, setSignOutError] = useState("");
+  const [users, setUsers] = useState([]);
+  const [questions, setQuestions] = useState([]);
   const [theme, setTheme] = useState(getStoredTheme);
   const [remoteDataStatus, setRemoteDataStatus] = useState({
     status: "loading",
@@ -212,12 +178,14 @@ function App() {
   const [resetStep, setResetStep] = useState("email");
   const [resetRequest, setResetRequest] = useState(null);
   const mode = getAllowedPage(location.pathname, currentUser);
+  const adminView = mode === "admin" && isAdminLoggedIn;
   const routeCategory =
     mode === "quiz" ? getQuizCategoryFromPath(location.pathname) : "";
 
   const goToPage = (page, options = {}) => {
     navigate(pageRoutes[page] || pageRoutes.login, {
       replace: Boolean(options.replace),
+      state: options.state,
     });
   };
 
@@ -228,7 +196,7 @@ function App() {
   };
 
   const fetchQuestionsFromApi = async () => {
-    const response = await apiFetch("/api/questions");
+    const response = await apiFetch("/api/questions", { authRole: adminView ? "admin" : "user" });
 
     if (!response.ok) {
       throw new Error("Unable to load quiz questions. Please try again.");
@@ -249,6 +217,11 @@ function App() {
   const fetchUsersFromApi = async () => {
     const response = await apiFetch("/api/users");
 
+    if (response.status === 401 || response.status === 403) {
+      setIsAdminLoggedIn(false);
+      setAdminMessage("Your administrator session expired. Please sign in again.");
+      return [];
+    }
     if (!response.ok) {
       throw new Error("Unable to load user data. Please try again.");
     }
@@ -290,28 +263,64 @@ function App() {
     currentUser ? users.find((user) => user.email === currentUser.email) : null;
 
   useEffect(() => {
+    for (const key of legacyKeys) localStorage.removeItem(key);
+    const controller = new AbortController();
+    setSessionError("");
+    readSession(controller.signal).then(session => {
+      if (controller.signal.aborted) return;
+      setCurrentUser(session.user);
+      setIsAdminLoggedIn(session.admin === true);
+      setSessionReady(true);
+    }).catch(() => {
+      if (!controller.signal.aborted) setSessionError("Could not restore your session.");
+    });
+    return () => controller.abort();
+  }, [sessionRetry]);
+
+  useEffect(() => {
+    if (!sessionReady) return;
     const requestedMode = getRequestedPageFromPath(location.pathname);
 
     if (requestedMode !== mode && location.pathname !== pageRoutes[mode]) {
       navigate(pageRoutes[mode], { replace: true });
     }
-  }, [currentUser, location.pathname, mode, navigate]);
+  }, [sessionReady, currentUser, location.pathname, mode, navigate]);
 
   useEffect(() => {
     let isCancelled = false;
 
+    if (!sessionReady) return;
+    const loadStudent = async () => {
+      if (!currentUser?.email) return [];
+      const response = await apiFetch("/api/profile");
+      if (isCancelled) return [];
+      if (response.status === 401 || response.status === 403) {
+        setCurrentUser(null);
+        return [];
+      }
+      if (!response.ok) throw new Error("Could not load your verified progress.");
+      const profile = await response.json();
+      const user = normalizeUser({
+        ...profile.user, stats: profile.stats, recentSolved: profile.recentSolved,
+        streak: profile.streak, activityDates: profile.activityDates,
+      });
+      if (!isCancelled && currentUser.email !== user.email) {
+        const session = { id: user.id, name: user.name, email: user.email };
+        setCurrentUser(session);
+      }
+      return [user];
+    };
     const loadRemoteData = async () => {
       setRemoteDataStatus({ status: "loading", message: "" });
 
       try {
         const [apiUsers, apiQuestions, apiContestSettings] = await Promise.all([
-          fetchUsersFromApi(),
+          adminView ? fetchUsersFromApi() : loadStudent(),
           fetchQuestionsFromApi(),
           fetchContestSettingsFromApi(),
         ]);
 
         if (!isCancelled) {
-          localStorage.setItem(USERS_KEY, JSON.stringify(apiUsers));
           setUsers(apiUsers);
         }
 
@@ -341,7 +350,7 @@ function App() {
     return () => {
       isCancelled = true;
     };
-  }, [remoteDataAttempt]);
+  }, [sessionReady, adminView, remoteDataAttempt, currentUser?.email]);
 
   const closeAdminPanel = () => {
     const fallbackPage = currentUser ? "quiz" : "login";
@@ -354,7 +363,7 @@ function App() {
     goToPage(fallbackPage, { replace: true });
   };
 
-  const handleAdminLogin = (event) => {
+  const handleAdminLogin = async (event) => {
     event.preventDefault();
 
     const username = adminForm.username.trim();
@@ -365,49 +374,83 @@ function App() {
       return;
     }
 
-    const validAdmin = adminAccessUser.some(
-      (admin) => admin.username === username && admin.password === password,
-    );
+    setAuthLoading(true);
+    try {
+      const response = await apiFetch("/api/admin/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username, password }),
+        authRole: "admin",
+      });
+      const payload = await response.json().catch(() => ({}));
 
-    if (!validAdmin) {
-      setAdminMessage("Admin username or password is incorrect.");
-      return;
+      if (!response.ok || !payload.authenticated) {
+        setAdminMessage(
+          payload.message || "Administrator sign-in could not be completed.",
+        );
+        return;
+      }
+
+      if (!(await readSession()).admin) {
+        throw new Error("Admin session unavailable. Check your browser cookie settings.");
+      }
+      setIsAdminLoggedIn(true);
+      setAdminForm({ username: "", password: "" });
+      setAdminMessage("");
+      goToPage("admin");
+    } catch (error) {
+      setAdminMessage(
+        error?.message || "Unable to connect to server. Please try again.",
+      );
+    } finally {
+      setAuthLoading(false);
     }
-
-    localStorage.setItem(ADMIN_SESSION_KEY, JSON.stringify(true));
-    setIsAdminLoggedIn(true);
-    setAdminForm({ username: "", password: "" });
-    setAdminMessage("");
-    goToPage("admin");
   };
 
-  const logoutAdmin = () => {
-    localStorage.removeItem(ADMIN_SESSION_KEY);
+  const signOut = async (role) => {
+    setSignOutError("");
+    try {
+      if (role === "user" && !(await prepareDraftLogout(currentUser?.id))) return false;
+      const path = role === "admin" ? "/api/admin/logout" : "/api/auth/logout";
+      const response = await apiFetch(path, { method: "POST", authRole: role });
+      if (!response.ok) throw new Error();
+      if (role === "user") notifyProgress();
+      return true;
+    } catch {
+      setSignOutError("Sign-out failed. Your session may still be active. Please try again.");
+      return false;
+    }
+  };
+
+  const logoutAdmin = async () => {
+    if (!(await signOut("admin"))) return;
     setIsAdminLoggedIn(false);
     setAdminForm({ username: "", password: "" });
     setAdminMessage("");
     closeAdminPanel();
   };
 
-  const identifyUser = (user) => {
+  const completeAuthentication = async (user) => {
     const normalizedUser = normalizeUser(user);
+    const session = await readSession();
+    if (session.user?.email !== normalizedUser.email) {
+      throw new Error("Session unavailable. Check your browser cookie settings.");
+    }
+    setIsAdminLoggedIn(false);
     const sessionUser = {
+      id: normalizedUser.id,
       name: normalizedUser.name,
       email: normalizedUser.email,
     };
-    localStorage.setItem(SESSION_KEY, JSON.stringify(sessionUser));
-    setUsers((currentUsers) => [
-      normalizedUser,
-      ...currentUsers.filter((item) => item.email !== normalizedUser.email),
-    ]);
+    setUsers([normalizedUser]);
     setCurrentUser(sessionUser);
-    goToPage("quiz");
-  };
-
-  const completeAuthentication = (user) => {
-    authRequestInFlight.current = false;
-    setAuthLoading(false);
-    identifyUser(user);
+    setForm(previous => ({ ...previous, password: "", otp: "" }));
+    notifyProgress();
+    if (premiumReturn) {
+      goToPage("premium", { replace: true, state: premiumReturn });
+    } else {
+      goToPage("quiz");
+    }
   };
 
   const handleSubmit = async (event) => {
@@ -441,7 +484,6 @@ function App() {
             password,
             dailyChallengeEmailOptIn: form.dailyChallengeEmailOptIn === true,
             username: makeUsername(name, email),
-            stats: getDefaultStats(),
             resume: getDefaultResume({ name, email }),
           }),
         });
@@ -457,24 +499,16 @@ function App() {
         }
 
         const data = await response.json();
-        let registeredUser = data?.user
-          ? normalizeUser({ ...data.user, password })
-          : null;
+        const registeredUser = data?.user ? normalizeUser(data.user) : null;
 
-        if (!registeredUser?.email) {
-          const apiUsers = await fetchUsersFromApi();
-          registeredUser =
-            apiUsers.find((user) => user.email === email) || null;
-        }
-
-        if (!registeredUser?.email) {
+        if (!registeredUser?.email || !data?.authenticated) {
           setMessage(
-            "Your account was created, but we could not load it. Please log in.",
+            "Your account was created, but secure sign-in could not be completed. Please log in.",
           );
           return;
         }
 
-        completeAuthentication(registeredUser);
+        await completeAuthentication(registeredUser);
         return;
       }
 
@@ -499,12 +533,12 @@ function App() {
       const data = await response.json();
       const loggedInUser = data?.user ? normalizeUser(data.user) : null;
 
-      if (!loggedInUser?.email) {
+      if (!loggedInUser?.email || !data?.authenticated) {
         setMessage("The server returned an invalid login response.");
         return;
       }
 
-      completeAuthentication(loggedInUser);
+      await completeAuthentication(loggedInUser);
     } catch (error) {
       setMessage(
         error?.message || "Unable to connect to server. Please try again.",
@@ -516,7 +550,7 @@ function App() {
   };
 
   const switchMode = () => {
-    goToPage(mode === "login" ? "register" : "login");
+    goToPage(mode === "login" ? "register" : "login", { state: premiumReturn });
     setForm({
       name: "",
       email: "",
@@ -528,7 +562,7 @@ function App() {
   };
 
   const openResetPassword = () => {
-    goToPage("reset");
+    goToPage("reset", { state: premiumReturn });
     setResetStep("email");
     setResetRequest(null);
     setForm({
@@ -565,20 +599,21 @@ function App() {
         body: JSON.stringify({ email }),
       });
 
-      if (!response.ok) {
-        const errorData = await response.json().catch(() => ({}));
-        setMessage(
-          response.status >= 500
-            ? "Unable to connect to server. Please try again."
-            : errorData.message || "Could not send OTP right now.",
-        );
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok && response.status !== 429) {
+        setMessage(payload.message || "Could not request a code. Please try again.");
         return;
       }
 
-      setResetRequest({ email, mode: "api" });
+      const wait = Number(payload.retryAfterSeconds) || 60;
+      setResetRequest({ email, resendAt: Date.now() + wait * 1000 });
       setResetStep("otp");
-      setForm((current) => ({ ...current, email, otp: "", password: "" }));
-      setMessage(`OTP sent to ${email}. Please check your inbox.`);
+      if (response.ok) {
+        setForm(current => ({ ...current, email, otp: "", password: "" }));
+      }
+      setMessage(response.status === 429
+        ? "Please wait before requesting another code. You can still enter an existing code."
+        : payload.message || "Check your email for a reset code.");
     } catch (error) {
       setMessage(
         error?.message || "Unable to connect to server. Please try again.",
@@ -614,8 +649,8 @@ function App() {
     const otp = form.otp.trim();
     const password = form.password;
 
-    if (!otp || !password) {
-      setMessage("Please enter OTP and new password.");
+    if (!/^\d{6}$/.test(otp) || !password) {
+      setMessage("Enter a six-digit code and a new password.");
       return;
     }
 
@@ -640,17 +675,15 @@ function App() {
 
       if (!response.ok) {
         const errorData = await response.json().catch(() => ({}));
-        setMessage(
-          response.status >= 500
-            ? "Unable to connect to server. Please try again."
-            : errorData.message || "Could not update password right now.",
-        );
+        setMessage(response.status === 429 && errorData.retryAfterSeconds
+          ? "Too many attempts. Try again in " + errorData.retryAfterSeconds + " seconds."
+          : errorData.message || "Could not update password right now.");
         return;
       }
 
       setResetRequest(null);
       setResetStep("email");
-      goToPage("login");
+      goToPage("login", { state: premiumReturn });
       setForm({
         name: "",
         email,
@@ -669,8 +702,10 @@ function App() {
     }
   };
 
-  const logout = () => {
-    localStorage.removeItem(SESSION_KEY);
+  const logout = async () => {
+    if (!(await signOut("user"))) return;
+    clearRecovery();
+    setUsers([]);
     setCurrentUser(null);
     goToPage("landing");
     setResetStep("email");
@@ -685,8 +720,15 @@ function App() {
     setMessage("");
   };
 
+  const beginReauthentication = async (plan) => {
+    if (currentUser && !(await signOut("user"))) return;
+    clearRecovery();
+    setCurrentUser(null);
+    setMessage("");
+    goToPage("login", { state: purchaseIntent({ ...location.state, plan, returnTo: "premium" }) });
+  };
+
   const saveQuestions = (updatedQuestions) => {
-    localStorage.setItem(QUESTIONS_KEY, JSON.stringify(updatedQuestions));
     setQuestions(updatedQuestions);
   };
 
@@ -798,6 +840,7 @@ function App() {
 
     const response = await apiFetch(`/api/users/${user.id}`, {
       method: "DELETE",
+      authRole: "admin",
     });
 
     if (!response.ok) {
@@ -827,6 +870,7 @@ function App() {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(changes),
+      authRole: mode === "admin" ? "admin" : "user",
     });
 
     if (!response.ok) {
@@ -848,134 +892,15 @@ function App() {
     );
 
     if (currentUser?.email === email && savedUser) {
-      const updatedSession = { name: savedUser.name, email };
-      localStorage.setItem(SESSION_KEY, JSON.stringify(updatedSession));
+      const updatedSession = { id: savedUser.id, name: savedUser.name, email: savedUser.email };
       setCurrentUser(updatedSession);
     }
   };
 
-  const recordQuizComplete = async ({
-    category,
-    totalQuestions,
-    score,
-    totalTimeSeconds = 0,
-    contestName = "",
-  }) => {
-    if (!currentUser) {
-      throw new Error("Please log in again before saving quiz results.");
-    }
-
-    const user = users.find((item) => item.email === currentUser.email);
-
-    if (!user?.id) {
-      throw new Error("Your account could not be identified. Please log in again.");
-    }
-
-    const stats = {
-      ...getDefaultStats(),
-      ...(user.stats || {}),
-      categories: user.stats?.categories || {},
-    };
-    const categoryStats = stats.categories?.[category] || {
-      solved: 0,
-      correct: 0,
-      completed: 0,
-      bestScore: 0,
-    };
-    const nextCategorySolved = categoryStats.solved + totalQuestions;
-    const nextCategoryStats = {
-      ...categoryStats,
-      solved: nextCategorySolved,
-      correct: categoryStats.correct + score,
-      completed: categoryStats.completed + 1,
-      bestScore: Math.max(categoryStats.bestScore, score),
-    };
-
-    const nextStats = {
-      ...stats,
-      totalSolved: stats.totalSolved + totalQuestions,
-      totalCorrect: stats.totalCorrect + score,
-      completedQuizzes: stats.completedQuizzes + 1,
-      bestScore: Math.max(stats.bestScore, score),
-      categories: {
-        ...stats.categories,
-        [category]: nextCategoryStats,
-      },
-      contestByName: stats.contestByName || {},
-    };
-
-    if (category === "Contest") {
-      const contestStats = stats.contest || getDefaultStats().contest;
-      const normalizedContestName = (
-        contestName ||
-        contestSettings?.contestName ||
-        "Weekly Contest"
-      ).trim();
-      const contestByNameStats = stats.contestByName || {};
-      const namedContestStats = contestByNameStats[normalizedContestName] || {
-        attempts: 0,
-        totalCorrect: 0,
-        totalQuestions: 0,
-        totalTimeSeconds: 0,
-        bestScore: 0,
-        bestAvgTimePerQuestion: 0,
-      };
-      const avgTimePerQuestion = totalQuestions
-        ? totalTimeSeconds / totalQuestions
-        : 0;
-      const bestAvgTimePerQuestion = contestStats.bestAvgTimePerQuestion || 0;
-      const namedBestAvgTimePerQuestion =
-        namedContestStats.bestAvgTimePerQuestion || 0;
-
-      nextStats.contest = {
-        attempts: (contestStats.attempts || 0) + 1,
-        totalCorrect: (contestStats.totalCorrect || 0) + score,
-        totalQuestions: (contestStats.totalQuestions || 0) + totalQuestions,
-        totalTimeSeconds:
-          (contestStats.totalTimeSeconds || 0) + totalTimeSeconds,
-        bestScore: Math.max(contestStats.bestScore || 0, score),
-        bestAvgTimePerQuestion:
-          bestAvgTimePerQuestion === 0
-            ? avgTimePerQuestion
-            : Math.min(bestAvgTimePerQuestion, avgTimePerQuestion),
-      };
-
-      nextStats.contestByName = {
-        ...contestByNameStats,
-        [normalizedContestName]: {
-          attempts: (namedContestStats.attempts || 0) + 1,
-          totalCorrect: (namedContestStats.totalCorrect || 0) + score,
-          totalQuestions:
-            (namedContestStats.totalQuestions || 0) + totalQuestions,
-          totalTimeSeconds:
-            (namedContestStats.totalTimeSeconds || 0) + totalTimeSeconds,
-          bestScore: Math.max(namedContestStats.bestScore || 0, score),
-          bestAvgTimePerQuestion:
-            namedBestAvgTimePerQuestion === 0
-              ? avgTimePerQuestion
-              : Math.min(namedBestAvgTimePerQuestion, avgTimePerQuestion),
-        },
-      };
-    }
-
-    const response = await apiFetch(`/api/users/${user.id}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ stats: nextStats }),
-    });
-
-    if (!response.ok) {
-      const errorData = await response.json().catch(() => ({}));
-      throw new Error(
-        errorData.message || "Could not save quiz results. Please try again.",
-      );
-    }
-
-    setUsers((currentUsers) =>
-      currentUsers.map((item) =>
-        item.email === currentUser.email ? { ...item, stats: nextStats } : item,
-      ),
-    );
+  const recordQuizComplete = (verifiedUser) => {
+    setUsers((items) => items.map(item =>
+      item.id === verifiedUser.id ? normalizeUser(verifiedUser) : item,
+    ));
   };
 
   const toggleUserBlock = async (email) => {
@@ -990,6 +915,7 @@ function App() {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ blocked: isBlocking }),
+      authRole: "admin",
     });
 
     if (!response.ok) {
@@ -1063,6 +989,7 @@ function App() {
         return (
           <AdminLogin
             form={adminForm}
+            isLoading={authLoading}
             message={adminMessage}
             onBack={closeAdminPanel}
             onChange={updateAdminForm}
@@ -1110,6 +1037,7 @@ function App() {
       if (mode === "compiler") {
         return (
           <CodeCompiler
+            workspace="compiler/editor"
             onLogout={logout}
             onToggleTheme={toggleTheme}
             theme={theme}
@@ -1168,7 +1096,7 @@ function App() {
 
       if (mode === "Questiondetail") {
         return (
-          <Questiondetail
+          <Questiondetail key={location.pathname}
             theme={theme}
             user={activeUser}
             problemId={location.pathname.replace(/^\/problem\//, "")}
@@ -1208,7 +1136,7 @@ function App() {
             if (window.history.length > 1) {
               navigate(-1);
             } else {
-              goToPage("login", { replace: true });
+              goToPage("login", { replace: true, state: premiumReturn });
             }
             setResetStep("email");
             setResetRequest(null);
@@ -1225,6 +1153,7 @@ function App() {
           onSendOtp={handleSendResetOtp}
           onSubmit={handleResetPassword}
           resetStep={resetStep}
+          resendAt={resetRequest?.resendAt || 0}
         />
       );
     }
@@ -1234,6 +1163,7 @@ function App() {
     return (
       <AuthPage
         form={form}
+        premiumReturn={premiumReturn}
         isLoading={authLoading}
         isRegister={isRegister}
         message={message}
@@ -1244,6 +1174,15 @@ function App() {
       />
     );
   };
+
+  if (!sessionReady && mode !== "landing") {
+    return (
+      <main className={`quiz-shell ${theme}-theme`}>
+        <LoadingState label="Checking your session..." error={sessionError}
+          onRetry={() => setSessionRetry(value => value + 1)} />
+      </main>
+    );
+  }
 
   const currentPage = (
     <Suspense
@@ -1260,6 +1199,7 @@ function App() {
   return (
     <>
     <SEOManager />
+    {signOutError && <p role="alert" className="form-message">{signOutError}</p>}
     <Routes>
       <Route path="/" element={currentPage} />
       <Route path="/index.html" element={currentPage} />
@@ -1300,16 +1240,16 @@ function App() {
 
       <Route
         path="/practice/:languageSlug"
-        element={<PracticeLearningPath />}
+        element={<PracticeLearningPath account={currentUser?.id} />}
       />
       <Route
         path="/practice/:languageSlug/modules/:moduleId"
-        element={<PracticeLearningPath />}
+        element={<PracticeLearningPath account={currentUser?.id} />}
       />
       <Route
         path="/practice-question/:id"
         element={
-          <Questiondetail
+          <Questiondetail key={location.pathname}
             questionSource="practice"
             theme={theme}
             user={currentUser}
@@ -1324,6 +1264,29 @@ function App() {
       <Route path="/practice-sheet" element={<Practice />} />
       <Route path="/dsa-problem-sheet" element={<Problemsheet />} />
 
+      {[pageRoutes.premiumLibrary, pageRoutes.premiumInterview, pageRoutes.premiumRoadmaps].map(path =>
+        <Route key={path} path={path} element={currentUser
+          ? <PremiumLibrary key={path + currentUser.id} path={path}
+              account={currentUser.id} theme={theme} onToggleTheme={toggleTheme} />
+          : <Navigate to={pageRoutes.login} replace />} />)}
+      {[pageRoutes.premium, pageRoutes.premiumDashboard].map(path => (
+        <Route key={path} path={path} element={
+          path === pageRoutes.premiumDashboard && !currentUser
+            ? <Navigate to={pageRoutes.login} replace />
+            : <PremiumPricing
+                key={path + (currentUser?.id || "guest")}
+                dashboard={path === pageRoutes.premiumDashboard}
+                onLogin={beginReauthentication}
+                onToggleTheme={toggleTheme}
+                theme={theme}
+                user={currentUser}
+              />
+        } />
+      ))}
+      <Route
+        path="/admin/premium"
+        element={<Navigate to={pageRoutes.admin} replace />}
+      />
       <Route path={pageRoutes.login} element={currentPage} />
       <Route path={pageRoutes.register} element={currentPage} />
       <Route path={pageRoutes.reset} element={currentPage} />
@@ -1333,7 +1296,12 @@ function App() {
       <Route path={pageRoutes.compiler} element={currentPage} />
       <Route path="/quiz/:categorySlug" element={currentPage} />
       <Route path={pageRoutes.profile} element={currentPage} />
+      <Route path={pageRoutes.publicSettings} element={currentUser
+        ? <DeveloperEditor account={currentUser.id} key={currentUser.id} />
+        : <Navigate to={pageRoutes.login} replace />} />
       <Route path={pageRoutes.editProfile} element={currentPage} />
+      <Route path="/assessment/:attemptId" element={<AssessmentPage key={currentUser?.id} account={currentUser?.id} />} />
+      <Route path="/certificate/:certificateId" element={<CertificatePage />} />
       <Route path={pageRoutes.certificate} element={currentPage} />
       <Route path={pageRoutes.resume} element={currentPage} />
       <Route path={pageRoutes.logout} element={currentPage} />
