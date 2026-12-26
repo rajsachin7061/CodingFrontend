@@ -48,7 +48,7 @@ function AuthPage({
           <label>
             Email
             <input
-              autoComplete="email"
+              autoComplete={isRegister ? "email" : "username"}
               disabled={isLoading}
               name="email"
               onChange={onChange}
