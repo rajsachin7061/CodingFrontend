@@ -10,6 +10,8 @@ const __dirname = path.dirname(__filename);
 // https://vitejs.dev/config/
 export default defineConfig(({ command, mode }) => {
   const env = loadEnv(mode, __dirname, "VITE_");
+  // Older Netlify sites still set this unused key. Keep it out of client settings.
+  delete env.VITE_API_URL;
   const allowed = new Set(["VITE_API_BASE_URL", "VITE_PROXY_TARGET"]);
   if (Object.keys(env).some(name => !allowed.has(name))) {
     throw new Error("Only VITE_API_BASE_URL and VITE_PROXY_TARGET are allowed in frontend settings.");
