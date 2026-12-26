@@ -1,5 +1,6 @@
 [build]
-  command = "npm run build"
+  # Keep browser sessions on this host via the /api/* rewrite, even with a stale site setting.
+  command = "VITE_API_BASE_URL='' npm run build"
   publish = "dist"
 
 [build.environment]
