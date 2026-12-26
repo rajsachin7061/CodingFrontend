@@ -460,9 +460,11 @@ function App() {
       return;
     }
 
-    const name = form.name.trim();
-    const email = form.email.trim().toLowerCase();
-    const password = form.password;
+    // Password managers can fill inputs without firing React's change handler.
+    const fields = new FormData(event.currentTarget);
+    const name = (fields.get("name") || "").trim();
+    const email = (fields.get("email") || "").trim().toLowerCase();
+    const password = fields.get("password");
 
     if (!email || !password || (mode === "register" && !name)) {
       setMessage("Please fill in all fields.");
@@ -470,6 +472,7 @@ function App() {
     }
 
     authRequestInFlight.current = true;
+    setForm(previous => ({ ...previous, name, email, password }));
     setAuthLoading(true);
     setMessage("");
 
@@ -524,7 +527,7 @@ function App() {
           response.status >= 500
             ? "Unable to connect to server. Please try again."
             : response.status === 401
-              ? "Invalid email or password."
+              ? "Email or password incorrect. Check your saved login or reset your password below."
               : errorData.message || "Could not log in right now. Please try again.",
         );
         return;
