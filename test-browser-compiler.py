@@ -20,6 +20,7 @@ with sync_playwright() as playwright:
     browser = playwright.chromium.launch(channel="chrome", headless=True)
     page = browser.new_page()
     requests = []
+    submissions = []
     page.on("pageerror", lambda error: print(str(error)[:180]))
 
     def intercept(route):
@@ -27,6 +28,13 @@ with sync_playwright() as playwright:
             route.fulfill(content_type="text/html", body="<!doctype html><body></body>",
                           headers={"Content-Security-Policy":
                                    "frame-ancestors 'none'; base-uri 'none'; object-src 'none'"})
+        elif route.request.url == "https://app.example.org/api/compile":
+            body = route.request.post_data_json
+            submissions.append(body)
+            if body["stdin"] == "invalid":
+                route.fulfill(content_type="text/html", body="<html></html>")
+            else:
+                route.fulfill(json=dict(output="Sample result", stdout="Sample result", code=0))
         else:
             requests.append(route.request.url)
             route.abort()
@@ -83,6 +91,16 @@ with sync_playwright() as playwright:
         page.frame_locator("iframe.compiler-preview").locator("summary").click(timeout=3000)
         page.locator(".compiler-actions .secondary-action").click()
         frame.wait_for(state="detached", timeout=3000)
+        for language in ("python", "java", "cpp"):
+            page.locator(".compiler-select select").select_option(language)
+            page.get_by_role("button", name="Run Code", exact=True).click()
+            page.locator(".compiler-output", has_text="Sample result").wait_for(timeout=4000)
+            assert submissions[-1]["language"] == language
+            assert submissions[-1]["stdin"] == "Coder"
+            assert "Hello, " in submissions[-1]["code"]
+        page.locator(".compiler-input textarea").fill("invalid")
+        page.get_by_role("button", name="Run Code", exact=True).click()
+        page.locator(".compiler-output", has_text="invalid response").wait_for(timeout=4000)
     assert requests == [], requests
     browser.close()
     print("Browser compiler checks passed")
