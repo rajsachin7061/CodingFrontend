@@ -1,4 +1,4 @@
-"""Run production UI, API and an isolated MongoDB. Only Piston is mocked."""
+"""Run production UI, API and an isolated MongoDB with a mocked managed compiler."""
 import os
 from pathlib import Path
 import socket
@@ -23,9 +23,14 @@ import {handlePageRequest} from './server/pageHandler.js';
 import {startAssessmentScheduler} from './server/assessments.js';
 const [dbPort,port,dist]=process.argv.slice(1);
 Object.assign(process.env, {MONGODB_URI:'mongodb://127.0.0.1:'+dbPort, MONGODB_DB_NAME:'isolated',
-  CORS_ORIGIN:'http://127.0.0.1:'+port, COMPILER_PROVIDER:'piston', PISTON_API_URL:'https://runner.invalid',
-  PISTON_API_TOKEN:'a'.repeat(64),NODE_ENV:'test',RENDER:'',TRUSTED_PROXY_HOPS:'1'});
-globalThis.fetch=async url=>Response.json(url.endsWith('runtimes')?[{language:'python',version:'3.12'},{language:'java',version:'21'}]:{run:{code:0,stdout:'42'}});
+  CORS_ORIGIN:'http://127.0.0.1:'+port, COMPILER_PROVIDER:'onlinecompiler',
+  ONLINECOMPILER_API_URL:'https://api.onlinecompiler.io/api/v2/piston',
+  ONLINECOMPILER_API_KEY:'mock-assessment.key',NODE_ENV:'test',RENDER:'',TRUSTED_PROXY_HOPS:'1'});
+globalThis.fetch=async (url, options)=>{
+  if (!url.startsWith(process.env.ONLINECOMPILER_API_URL+'/') ||
+      options.headers.Authorization !== process.env.ONLINECOMPILER_API_KEY) throw new Error('Unexpected provider request');
+  return Response.json(url.endsWith('runtimes')?[{language:'python',version:'3.12'},{language:'java',version:'21'}]:{run:{code:0,stdout:'42',stderr:''}});
+};
 await connectDb();
 const user=await User.create({name:'Test Student',email:'test@example.org',passwordHash:'$argon2id$test'});
 for(const role of ['user','admin']) await AuthSession.create({role,userId:user._id,cookieVersion:1,
@@ -250,7 +255,10 @@ with tempfile.TemporaryDirectory() as folder, sync_playwright() as pw:
         page.get_by_text("Private draft saved.").wait_for()
         check_primary("Publish profile")
         url = base + "/u/test_dev"
-        assert page.request.get(base+"/api/public/profiles/test_dev").status == 404
+        # APIRequestContext does not inherit the page's profile fixture header.
+        preview_response = page.request.get(base+"/api/public/profiles/test_dev",
+                                            headers={"X-Profile-Fixture": "1"})
+        assert preview_response.status == 404, preview_response.status
         click("Publish profile")
         page.get_by_text("Profile published.").wait_for()
         page.get_by_label("Professional headline").fill("Developer and teacher")
